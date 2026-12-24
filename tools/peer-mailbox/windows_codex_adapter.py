@@ -106,7 +106,19 @@ class WindowsCodexAdapter:
         if not Path(row[1]).samefile(c.cwd):
             raise ValueError("cwd_not_allowed")
         rollout = Path(row[2]).resolve(strict=True)
-        if not rollout.is_relative_to((c.codex_home / "sessions").resolve(strict=True)):
+        # Native Codex can store a Windows extended-length (\\?\) path,
+        # while the configured home uses the ordinary spelling. Compare actual
+        # resolved directory identities instead of lexical prefixes.
+        sessions = (c.codex_home / "sessions").resolve(strict=True)
+        inside = False
+        for parent in rollout.parents:
+            try:
+                if parent.samefile(sessions):
+                    inside = True
+                    break
+            except OSError:
+                continue
+        if not inside:
             raise ValueError("rollout_not_allowed")
         if rollout.suffix != ".jsonl" or c.thread_id not in rollout.name:
             raise ValueError("rollout_not_allowed")
