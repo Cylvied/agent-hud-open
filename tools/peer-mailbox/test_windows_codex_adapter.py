@@ -1,4 +1,5 @@
 import json
+import os
 import pathlib
 import sqlite3
 import tempfile
@@ -65,6 +66,20 @@ class AdapterTests(unittest.TestCase):
         for m in [self.msg(to_alias="production"),self.msg(expires_at_ms=0),
                   self.msg(text="x"*4097),self.msg(kind="reply"),self.msg(msg_id="../bad")]:
             self.assertEqual(self.adapter.deliver(m)["status"],"rejected")
+        self.assertEqual(self.calls,[])
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended path")
+    def test_windows_extended_rollout_path(self):
+        with closing(sqlite3.connect(self.home/"state_5.sqlite")) as db, db:
+            db.execute("UPDATE threads SET rollout_path=?", ("\\\\?\\"+str(self.rollout),))
+        self.assertEqual(self.adapter.deliver(self.msg())["status"],"queued")
+
+    def test_outside_rollout_path(self):
+        outside = self.cwd / self.rollout.name
+        outside.write_text("", encoding="utf-8")
+        with closing(sqlite3.connect(self.home/"state_5.sqlite")) as db, db:
+            db.execute("UPDATE threads SET rollout_path=?", (str(outside),))
+        self.assertEqual(self.adapter.deliver(self.msg())["status"],"rejected")
         self.assertEqual(self.calls,[])
 
     def test_wrong_cwd(self):
