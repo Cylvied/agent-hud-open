@@ -351,3 +351,8 @@ mod tests {
         );
     }
 }
+
+/// Running GUI Codex/ChatGPT applications (not the console codex.exe).
+pub(super) fn codex_gui_processes() -> Vec<(u32, PathBuf)> {
+    running::processes(programs(CODEX))
+}
