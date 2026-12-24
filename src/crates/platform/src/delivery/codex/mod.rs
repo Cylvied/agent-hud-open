@@ -58,6 +58,24 @@ pub trait CodexTransport: Send + Sync {
         request: &SendRequest,
         timeout: Duration,
     ) -> Result<Receipt>;
+    /// Confirm the exact local desktop owner before a reviewed peer submission.
+    /// The default never gives a different transport or a fixture live access.
+    fn reviewed_queue_ready(&self, _data: &Path, _thread: &str) -> Result<()> {
+        Err(Failure::Unavailable(
+            "Reviewed peer delivery requires a verified native Codex Desktop owner".into(),
+        ))
+    }
+    /// Only the native queue, with no CLI, wake, takeover or session creation.
+    fn deliver_reviewed_queue(
+        &self,
+        _data: &Path,
+        _thread: &str,
+        _text: &str,
+        _message_id: &str,
+        _timeout: Duration,
+    ) -> Result<()> {
+        Err(Failure::Unsupported("No reviewed peer queue".into()))
+    }
     /// `deliver`, for a thread Agent HUD took over (`SessionDrivers::
     /// take`): it runs in Agent HUD's own `codex exec resume`, never
     /// in the queue, which would wake the desktop app to take it back.
@@ -108,6 +126,46 @@ impl CodexTransport for NativeCodexTransport {
             timeout,
             self.queue.as_ref(),
         )
+    }
+    fn reviewed_queue_ready(&self, data: &Path, thread: &str) -> Result<()> {
+        let route = self
+            .queue
+            .as_ref()
+            .ok_or_else(|| Failure::Unavailable("No native Codex queue".into()))?;
+        if !valid_uuid(thread)
+            || !app_here(route)
+            || !thread_active(data, thread)
+            || !thread_open(data, thread)
+            || !crate::os::codex_desktop_owner(
+                &data
+                    .join("thread-writer-locks")
+                    .join(format!("{thread}.lock")),
+                &route.applications,
+            )
+        {
+            return Err(Failure::Unavailable(
+                "The selected Codex Desktop thread is not open in its verified local desktop owner"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+    fn deliver_reviewed_queue(
+        &self,
+        data: &Path,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        // Recheck immediately adjacent to the only mutation. A disappearing
+        // owner never causes a CLI resume or a different session's wake.
+        self.reviewed_queue_ready(data, thread)?;
+        let route = self
+            .queue
+            .as_ref()
+            .ok_or_else(|| Failure::Unavailable("No native Codex queue".into()))?;
+        queue::enqueue_stdio(route, data, thread, text, message_id, timeout)
     }
     fn deliver_own(
         &self,

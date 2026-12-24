@@ -110,3 +110,29 @@ fn processes() -> HashMap<u32, (u32, String)> {
     unsafe { CloseHandle(snapshot) };
     found
 }
+
+/// Verify the exact lock holder belongs to one of the GUI applications the
+/// local queue route knows. A console codex.exe alone is not a desktop owner.
+pub(crate) fn codex_desktop_owner(path: &Path, applications: &[std::path::PathBuf]) -> bool {
+    let Some(mut pid) = holding(path) else {
+        return false;
+    };
+    let processes = processes();
+    let desktops = super::apps::codex_gui_processes();
+    let mut seen = std::collections::HashSet::new();
+    while pid > 1 && seen.len() < 16 && seen.insert(pid) {
+        if desktops.iter().any(|(desktop, executable)| {
+            *desktop == pid
+                && applications
+                    .iter()
+                    .any(|allowed| super::same_path(allowed, executable))
+        }) {
+            return true;
+        }
+        let Some((parent, _)) = processes.get(&pid) else {
+            break;
+        };
+        pid = *parent;
+    }
+    false
+}

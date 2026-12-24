@@ -26,3 +26,25 @@ pub(crate) fn file_holder_pid(path: &Path) -> Option<i32> {
         .filter_map(|line| line.trim().parse::<i32>().ok())
         .find(|pid| *pid != own)
 }
+
+/// A bare CLI named Codex is not a desktop app. The executable that holds
+/// this exact lock must be inside one of the locally discovered app bundles.
+pub(crate) fn codex_desktop_owner(path: &Path, applications: &[std::path::PathBuf]) -> bool {
+    let Some(bundle) = file_holder_pid(path)
+        .and_then(executable_path)
+        .and_then(|path| super::super::outer_bundle(&path))
+    else {
+        return false;
+    };
+    let Ok(bundle) = bundle.canonicalize() else {
+        return false;
+    };
+    applications.iter().any(|folder| {
+        ["Codex.app", "ChatGPT.app"].iter().any(|name| {
+            folder
+                .join(name)
+                .canonicalize()
+                .is_ok_and(|candidate| candidate == bundle)
+        })
+    })
+}

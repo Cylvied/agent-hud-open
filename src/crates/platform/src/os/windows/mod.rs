@@ -15,7 +15,7 @@ mod holder;
 mod junction;
 pub(crate) mod pipe;
 mod process;
-pub(crate) use holder::file_holder;
+pub(crate) use holder::{codex_desktop_owner, file_holder};
 /// A process is only ended for good here, with no word to it first and its
 /// console left as it was: a session another program has open stays there.
 pub(crate) const ENDS_PROCESSES: bool = false;

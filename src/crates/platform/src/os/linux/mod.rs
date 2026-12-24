@@ -358,3 +358,8 @@ mod tests {
         assert_eq!(super::appimage(&current, &|_: &str| None), None);
     }
 }
+
+/// The peer reviewed path requires a verified native desktop owner.
+pub(crate) fn codex_desktop_owner(_path: &Path, _applications: &[PathBuf]) -> bool {
+    false
+}
