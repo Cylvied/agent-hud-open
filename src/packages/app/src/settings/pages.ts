@@ -123,6 +123,14 @@ const builtInPages = (
     group: "agents",
   },
   {
+    id: "peer-review",
+    label: t("Reviewed peer messages"),
+    icon: MessagesSquare,
+    color: "#5e5ce6",
+    description: t("Human-reviewed peer mailbox."),
+    group: "devices",
+  },
+  {
     // What paired phones read: quota and token usage, never sessions.
     id: "local-network",
     label: t("Local Network"),

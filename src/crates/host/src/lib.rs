@@ -27,6 +27,7 @@ mod instance;
 mod launch_check;
 mod mcp_clients;
 mod messages;
+mod peer_review;
 mod phones;
 mod picture;
 mod placement;
@@ -117,6 +118,7 @@ pub fn run_with_options(
         .invoke_handler({
             let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
                 requests::native_request,
+                peer_review::native_peer_review,
                 backend::cached_snapshot,
                 startup_mode,
                 appearance::window_appearance,

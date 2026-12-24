@@ -18,6 +18,7 @@ import { PricesPane } from "./settings/PricesPane";
 import { HooksSettings } from "./settings/HooksSettings";
 import { AgentsPage } from "./settings/brands/AgentsPage";
 import { RelaysPane } from "./settings/RelaysPane";
+import { PeerReviewPane } from "./settings/PeerReviewPane";
 import { UpdatesPane } from "./settings/UpdatesPane";
 import type { SettingsPaneProps } from "./settings/SettingsPrimitives";
 
@@ -84,6 +85,7 @@ export default function SettingsPane({
         onLayout={onLayout}
       />
     );
+  if (page === "peer-review") return <PeerReviewPane {...settingsProps} />;
   if (page === "local-network") return <LocalNetworkPane {...settingsProps} />;
   if (page === "updates") return <UpdatesPane {...settingsProps} />;
   if (page === "experimental") return <ExperimentalPane {...settingsProps} />;
