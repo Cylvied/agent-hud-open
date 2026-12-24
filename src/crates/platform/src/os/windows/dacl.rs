@@ -22,6 +22,16 @@ const SYSTEM: &str = "S-1-5-18";
 /// Windows may store that one entry per user as two, one for the directory
 /// and one passed on to what is made in it; both shapes count.
 pub(super) fn private(path: &Path, user: &str) -> bool {
+    private_acl(path, user, true)
+}
+
+/// A private file may inherit an already-private parent's ACL. Its effective
+/// DACL must still grant nobody except this user and SYSTEM. No ACL is set.
+pub(super) fn private_file_acl(path: &Path, user: &str) -> bool {
+    private_acl(path, user, false)
+}
+
+fn private_acl(path: &Path, user: &str, directory: bool) -> bool {
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
     let path = wide(path.as_os_str());
@@ -45,7 +55,7 @@ pub(super) fn private(path: &Path, user: &str) -> bool {
     let mut control = 0;
     let mut revision = 0;
     if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
-        || control & SE_DACL_PROTECTED == 0
+        || (directory && control & SE_DACL_PROTECTED == 0)
     {
         return false;
     }
@@ -76,5 +86,5 @@ pub(super) fn private(path: &Path, user: &str) -> bool {
         opens |= full && flags & INHERIT_ONLY_ACE == 0;
         passes_on |= full && flags & inherits == inherits;
     }
-    opens && passes_on
+    opens && (!directory || passes_on)
 }

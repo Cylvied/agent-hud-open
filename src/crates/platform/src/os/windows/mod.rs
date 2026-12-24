@@ -419,3 +419,5 @@ mod tests {
         assert!(!registered_url("open"));
     }
 }
+
+pub(crate) use files::verify_peer_private_path;
