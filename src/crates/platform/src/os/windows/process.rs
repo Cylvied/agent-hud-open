@@ -156,14 +156,19 @@ impl Drop for ProcessHandle {
     }
 }
 
+fn filetime_ticks(ft: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
 fn filetime_to_unix_seconds(ft: windows_sys::Win32::Foundation::FILETIME) -> Option<i64> {
-    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-    let secs = ticks / TICKS_PER_SECOND;
+    let secs = filetime_ticks(ft) / TICKS_PER_SECOND;
     let unix = secs.checked_sub(WINDOWS_TO_UNIX_EPOCH_SECS)?;
     i64::try_from(unix).ok()
 }
 
-fn creation_unix_seconds(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<i64> {
+fn creation_filetime(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<windows_sys::Win32::Foundation::FILETIME> {
     use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
     let mut created = FILETIME {
         dwLowDateTime: 0,
@@ -183,9 +188,11 @@ fn creation_unix_seconds(handle: windows_sys::Win32::Foundation::HANDLE) -> Opti
     };
     // SAFETY: `handle` is a valid process handle with PROCESS_QUERY_LIMITED_INFORMATION.
     let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
-    (ok != 0)
-        .then(|| filetime_to_unix_seconds(created))
-        .flatten()
+    (ok != 0).then_some(created)
+}
+
+fn creation_unix_seconds(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<i64> {
+    creation_filetime(handle).and_then(filetime_to_unix_seconds)
 }
 
 fn handle_runs(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
@@ -255,10 +262,43 @@ pub(crate) fn process_start(pid: i32) -> Option<i64> {
     creation_unix_seconds(handle.0)
 }
 
-/// Not read on Windows yet: no client's hooks whose process is told by it
-/// (Kimi Code's) are launched here.
-pub(crate) fn process_stamp(_pid: u32) -> Option<String> {
-    None
+/// Exact birth identity of one currently live, same-user Windows process.
+/// This is a strict evidence query, not `process_runs`'s tolerant liveness
+/// heuristic. Access denial, missing owner, missing birth time or exit all
+/// fail closed. Hold one process handle throughout, so owner and creation time
+/// cannot accidentally refer to different processes after a PID is reused.
+pub(crate) fn process_stamp(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    if pid == 0 {
+        return None;
+    }
+    let me = token_user(unsafe { GetCurrentProcess() })?;
+    // SAFETY: query and wait access only, no process modification.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let handle = ProcessHandle(handle);
+    if !handle_runs(handle.0) {
+        return None;
+    }
+    let owner = token_user(handle.0)?;
+    // SAFETY: both SIDs are owned by their TOKEN_USER buffers.
+    if unsafe { EqualSid(sid(&owner), sid(&me)) } == 0 {
+        return None;
+    }
+    let ticks = filetime_ticks(creation_filetime(handle.0)?);
+    if ticks == 0 || !handle_runs(handle.0) {
+        return None;
+    }
+    // Keep all 100ns FILETIME bits; seconds rounding is not an identity.
+    Some(format!("{pid}@windows:{ticks:016x}"))
 }
 
 /// Not asked on Windows yet: no process counts as reading a terminal, so a
@@ -351,6 +391,47 @@ mod tests {
             )),
             Some(sample as i64)
         );
+    }
+
+    #[test]
+    fn strict_process_stamp_uses_exact_filetime_and_live_same_user_handle() {
+        if std::env::var_os("AGENT_HUD_STRICT_STAMP_CHILD").is_some() {
+            use std::io::Read;
+            // The parent owns the pipe. Keep this exact process alive until
+            // the parent has read its identity; EOF lets it exit on failure.
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            return;
+        }
+        let own = std::process::id();
+        let stamp = process_stamp(own).expect("same-user own process is readable");
+        assert_eq!(process_stamp(own), Some(stamp.clone()));
+        let raw = u64::from_str_radix(stamp.strip_prefix(&format!("{own}@windows:")).unwrap(), 16)
+            .unwrap();
+        // Compare the full native birth token, not a Unix second.
+        let ft = creation_filetime(unsafe { GetCurrentProcess() }).unwrap();
+        assert_eq!(raw, filetime_ticks(ft));
+        assert!(raw > 0);
+        assert_eq!(process_stamp(0), None);
+        assert_eq!(process_stamp(u32::MAX), None);
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "strict_process_stamp_uses_exact_filetime_and_live_same_user_handle",
+                "--test-threads=1",
+            ])
+            .env("AGENT_HUD_STRICT_STAMP_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let child_stamp = process_stamp(pid).expect("live child process has an identity");
+        assert_ne!(child_stamp, stamp);
+        assert_eq!(process_stamp(pid), Some(child_stamp));
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(process_stamp(pid), None);
     }
 
     #[test]
