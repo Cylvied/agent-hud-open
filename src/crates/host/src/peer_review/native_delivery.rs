@@ -31,6 +31,8 @@ fn local_dir(root: &Path) -> Result<PathBuf> {
 pub(super) fn state(local: &Path, id: &str) -> Option<&'static str> {
     for (suffix, status) in [
         ("native-queued", "native_queued"),
+        ("sidecar-accepted", "native_queued"),
+        ("sidecar-attempt", "native_unknown"),
         ("native-prepared", "native_prepared"),
         ("native-attempt", "native_unknown"),
     ] {
@@ -121,6 +123,9 @@ pub(super) fn confirm_and_submit(
     // Durable exact claim before any potential delivery. A crash or refusal
     // after this point is not a reason to automatically retry the message.
     let claim = serde_json::to_vec(&current).map_err(|_| "Invalid approved handoff")?;
+    if claim.len() > MAX_ENVELOPE {
+        return Err("Approved native intent exceeds the local file limit".into());
+    }
     local_write(&file(&local, &current.id, "native-attempt")?, &claim)?;
     if cfg!(target_os = "windows") && current.target.client == "codex" {
         let Ok(clients) = clients(app) else {

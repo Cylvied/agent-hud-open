@@ -2,7 +2,7 @@
 //! This is not an agent-callable tool, SSH shell, listener or background task.
 //! The local owner sets an existing trusted SSH alias and one fixed remote
 //! directory. Message names and folder names are never taken as command text.
-use agent_hud_platform::delivery::process::{CommandPlan, run_scoped_peer_sftp};
+use agent_hud_platform::delivery::process::{run_scoped_peer_sftp, CommandPlan};
 use std::{
     collections::BTreeMap,
     fs,
@@ -391,11 +391,9 @@ mod tests {
             assert!(valid.list("../messages").is_err());
             assert!(valid.read("messages", "../bad.json").is_err());
             assert!(valid.publish("messages", "../bad", b"x").is_err());
-            assert!(
-                valid
-                    .publish("messages", ID, &vec![0u8; MAX_ENVELOPE + 1])
-                    .is_err()
-            );
+            assert!(valid
+                .publish("messages", ID, &vec![0u8; MAX_ENVELOPE + 1])
+                .is_err());
             assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         })();
         fs::remove_dir(&scratch).unwrap();

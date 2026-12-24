@@ -4,6 +4,7 @@ mod approval;
 mod config;
 mod native_delivery;
 mod protocol;
+mod sftp;
 mod transport;
 #[cfg(test)]
 use config::private_root;
@@ -146,7 +147,11 @@ fn status(local: &Path, id: &str) -> Result<&'static str> {
     Ok("pending")
 }
 fn encode(m: &Envelope) -> Result<Vec<u8>> {
-    serde_json::to_vec(m).map_err(|_| "Invalid peer envelope".into())
+    let raw = serde_json::to_vec(m).map_err(|_| "Invalid peer envelope")?;
+    if raw.len() > MAX_ENVELOPE {
+        return Err("Encoded peer envelope exceeds the mailbox limit".into());
+    }
+    Ok(raw)
 }
 fn mark(local: &Path, id: &str, suffix: &str) -> Result<()> {
     local_write(&file(local, id, suffix)?, b"")

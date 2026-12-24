@@ -5,7 +5,12 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub(super) enabled: bool,
-    pub(super) shared_dir: PathBuf,
+    #[serde(default)]
+    pub(super) shared_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) sftp_alias: Option<String>,
+    #[serde(default)]
+    pub(super) sftp_dir: Option<String>,
     pub(super) local_host: String,
     pub(super) local_alias: String,
     pub(super) peer_host: String,

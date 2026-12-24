@@ -242,3 +242,38 @@ fn native_preview_requires_accepted_exact_row_and_bound_target() {
     mark(&ledger_path(&root), &m.msg_id, "native-attempt").unwrap();
     assert!(native_delivery::preview(&root, &params).is_err());
 }
+
+/// Explicit, disposable integration test for the two owner-controlled test
+/// computers. Never runs in the ordinary suite and never invokes an Agent.
+#[test]
+#[ignore = "requires an explicitly selected synthetic peer fixture root and message ID"]
+fn review_explicit_synthetic_transport_fixture() {
+    let root = PathBuf::from(std::env::var_os("AGENTHUD_PEER_FIXTURE_ROOT").expect("fixture root"));
+    let id = std::env::var("AGENTHUD_PEER_FIXTURE_ID").expect("fixture id");
+    assert!(root.is_absolute() && protocol::id(&id));
+    let cfg = config_at(&config_path(&root)).unwrap().unwrap();
+    assert_eq!(cfg.local_host, "fixture-windows");
+    assert_eq!(cfg.peer_host, "fixture-mac");
+    assert_eq!(cfg.local_alias, "review");
+    assert_eq!(cfg.peer_alias, "review");
+    assert_eq!(cfg.key_hex, "ab".repeat(32));
+    assert!(cfg.approved_target.is_none());
+    let state = process(&root, "state", &json!({})).unwrap();
+    let row = state["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["envelope"]["msg_id"] == id)
+        .expect("signed fixture received");
+    assert_eq!(row["direction"], "inbound");
+    assert_eq!(row["status"], "pending");
+    assert_eq!(
+        row["envelope"]["text"],
+        "HUD-REVIEWED-MAILBOX-SFTP-FIXTURE-20261224"
+    );
+    let sig = row["envelope"]["sig"].as_str().unwrap();
+    let result = process(&root, "review", &json!({"id":id,"sig":sig})).unwrap();
+    assert_eq!(result["status"], "accepted");
+    assert_eq!(result["peer_receipt"], "queued");
+    assert!(process(&root, "review", &json!({"id":id,"sig":sig})).is_err());
+}

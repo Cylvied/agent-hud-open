@@ -83,24 +83,32 @@ impl Mounted {
 
 pub(super) enum Remote {
     Mounted(Mounted),
+    Sftp(super::sftp::Sftp),
 }
 impl Remote {
     pub fn from_config(c: &Config, local: &Path) -> Result<Self> {
-        Ok(Self::Mounted(Mounted::new(&c.shared_dir, local)?))
+        match (&c.shared_dir,&c.sftp_alias,&c.sftp_dir){
+            (Some(path),None,None)=>Ok(Self::Mounted(Mounted::new(path,local)?)),
+            (None,Some(alias),Some(path))=>Ok(Self::Sftp(super::sftp::Sftp::new(alias,path,&init_private(&local.join("sftp-scratch"))?)?)),
+            _=>Err("Choose one dedicated mailbox transport: a mount or existing trusted SFTP alias and path".into()),
+        }
     }
     fn list(&self, folder: &str) -> Result<Vec<String>> {
         match self {
             Self::Mounted(m) => m.list(folder),
+            Self::Sftp(s) => s.list(folder),
         }
     }
     fn read(&self, folder: &str, name: &str) -> Result<Vec<u8>> {
         match self {
             Self::Mounted(m) => m.read(folder, name),
+            Self::Sftp(s) => s.read(folder, name),
         }
     }
     pub fn publish(&self, folder: &str, id: &str, bytes: &[u8]) -> Result<()> {
         match self {
             Self::Mounted(m) => m.publish(folder, id, bytes),
+            Self::Sftp(s) => s.publish(folder, id, bytes),
         }
     }
     /// Multiple unique transfer filenames may have the same ID. Only exactly
@@ -108,7 +116,11 @@ impl Remote {
     /// marks that ID unknown rather than permitting a partial review.
     pub fn collect(&self, folder: &str) -> Result<BTreeMap<String, Option<Vec<u8>>>> {
         let mut result: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
-        for name in self.list(folder)? {
+        let names = self.list(folder)?;
+        if matches!(self, Self::Sftp(_)) && names.len() > 32 {
+            return Err("SFTP mailbox has more than 32 files; archive old test/expired messages before refreshing".into());
+        }
+        for name in names {
             let Some(id) = basename_id(&name) else {
                 continue;
             };
