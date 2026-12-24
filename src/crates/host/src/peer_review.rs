@@ -1,5 +1,6 @@
 //! Opt-in human-reviewed file mailbox. It only stages and reviews text. No
-//! watchers, runtime delivery, network listeners or agent-callable endpoints.
+//! watchers or network listeners; separately opted-in agent drafts stay local.
+pub(crate) mod agent_drafts;
 mod approval;
 mod config;
 mod native_delivery;
@@ -257,6 +258,7 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
                     if let Some(Some(raw)) = receipt_rows.get(&m.msg_id) {
                         if let Ok(r) = serde_json::from_slice::<ReviewReceipt>(raw) {
                             if r.verify(&m, &key, at).is_ok() {
+                                agent_drafts::cache_receipt(&local, &m, raw)?;
                                 s = if r.status == "accepted" {
                                     "accepted"
                                 } else {
@@ -266,7 +268,7 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
                         }
                     }
                 }
-                rows.push(json!({"direction":if incoming{"inbound"}else{"outbound"},"status":if m.expires_at_ms<=at{"expired"}else{s},"retained_status":s,"native_status":native_delivery::state(&local,&m.msg_id),"envelope":m}));
+                rows.push(json!({"direction":if incoming{"inbound"}else{"outbound"},"status":if m.expires_at_ms<=at{"expired"}else{s},"retained_status":s,"native_status":native_delivery::state(&local,&m.msg_id),"agent_origin":if incoming{None}else{agent_drafts::origin(&local,&m)?},"envelope":m}));
             }
             Ok(
                 json!({"enabled":true,"local_host":c.local_host,"local_alias":c.local_alias,"peer_host":c.peer_host,"peer_alias":c.peer_alias,"approved_target":c.approved_target,"rows":rows}),
@@ -407,7 +409,16 @@ pub(crate) async fn native_peer_review(
             )?;
             let envelope: Envelope = serde_json::from_value(preview["envelope"].clone())
                 .map_err(|_| "Invalid approval preview")?;
-            if !approval::confirm(&app, &method, &envelope)? {
+            if !approval::confirm(
+                &app,
+                &method,
+                &envelope,
+                if method == "publish" {
+                    agent_drafts::origin(&ledger_path(&root), &envelope)?
+                } else {
+                    None
+                },
+            )? {
                 return Err("Peer review cancelled".into());
             }
         }

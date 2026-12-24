@@ -18,6 +18,8 @@ pub(super) struct Config {
     pub(super) key_hex: String,
     #[serde(default)]
     pub(super) approved_target: Option<native_delivery::ApprovedTarget>,
+    #[serde(default)]
+    pub(super) allowed_callers: Vec<agent_drafts::Caller>,
 }
 
 impl Config {
@@ -73,6 +75,7 @@ pub(super) fn config_at(path: &Path) -> Result<Option<Config>> {
         .iter()
         .all(|s| protocol::alias(s))
         || c.local_host == c.peer_host
+        || !agent_drafts::valid_allowlist(&c.allowed_callers)
     {
         return Err("Invalid peer endpoints".into());
     }

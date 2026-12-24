@@ -11,6 +11,7 @@ import {
   type HostTool,
 } from "./host-tools.ts";
 import { engine, guarded } from "./reply.ts";
+import { peerCaller } from "./peer-caller.ts";
 import {
   checkedByTheApp,
   localWrite,
@@ -254,15 +255,19 @@ serveStdio(() => {
               : { ...localWrite, idempotentHint: false },
           },
           (params, context) => {
-            const named = caller(
-              context.mcpReq._meta as Record<string, unknown> | undefined,
+            const meta = context.mcpReq._meta as
+              Record<string, unknown> | undefined;
+            const peer = ["peer_stage", "peer_status", "peer_replies"].includes(
+              tool.name,
             );
+            const named = peer ? null : caller(meta);
             return guarded(
               "host_tool",
               {
                 name: tool.name,
                 arguments: params,
                 caller: named,
+                ...(peer ? { peer_caller: peerCaller(meta) } : {}),
                 // Always, so the app can tell a client its hooks name (TRAE,
                 // Kimi, ...) or a Harness host its plugin noted from Claude
                 // Code's session id inherited through the environment by an

@@ -25,6 +25,7 @@ type Entry = {
   direction: "inbound" | "outbound";
   status: string;
   native_status?: string | null;
+  agent_origin?: { client: string; session_id: string } | null;
   envelope: Envelope;
 };
 type Target = { client: string; session_id: string; thread_id: string };
@@ -244,7 +245,7 @@ export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
                 <Row
                   key={`${entry.direction}:${e.msg_id}`}
                   title={`${e.from_host}/${e.from_alias} → ${e.to_host}/${e.to_alias}`}
-                  subtitle={`${e.msg_id}${e.reply_to ? ` · reply to ${e.reply_to}` : ""}`}
+                  subtitle={`${e.msg_id}${e.reply_to ? ` · reply to ${e.reply_to}` : ""}${entry.agent_origin ? ` · ${t("Local initiating session", "本机发起会话")}: ${entry.agent_origin.client}/${entry.agent_origin.session_id}` : ""}`}
                   tag={
                     <Pill>
                       {entry.status}
@@ -372,7 +373,7 @@ export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
             >
               <Row
                 title={`${review.envelope.from_host}/${review.envelope.from_alias} → ${review.envelope.to_host}/${review.envelope.to_alias}`}
-                subtitle={review.envelope.msg_id}
+                subtitle={`${review.envelope.msg_id}${review.agent_origin ? ` · ${t("Local initiating session", "本机发起会话")}: ${review.agent_origin.client}/${review.agent_origin.session_id}` : ""}`}
                 below={
                   <pre
                     style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}

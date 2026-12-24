@@ -438,3 +438,37 @@ test("draft_hud offers every Simple usage style, logos alone included", async ()
     await client.close();
   }
 });
+
+test("real relay stages only the peer tool request with strict metadata projection", async () => {
+  const peer = { ...tool, name: "peer_stage" };
+  const fake = engine("peer-stage", [peer]);
+  const client = await connect(fake.file, { AGENTHUD_MCP_CLIENT: "codex" });
+  try {
+    const thread = "10000000-0000-4000-8000-000000000001";
+    const turn = "30000000-0000-4000-8000-000000000001";
+    await client.callTool({
+      name: "peer_stage",
+      arguments: { text: "fixture draft" },
+      _meta: { "x-codex-turn-metadata": { thread_id: thread, turn_id: turn } },
+    });
+    const requests = () =>
+      fake.requests().filter((r) => r.method === "host_tool");
+    const exact = requests().at(-1).params;
+    assert.equal(exact.name, "peer_stage");
+    assert.equal(exact.caller, null);
+    assert.deepEqual(exact.peer_caller, {
+      client: "codex",
+      sessionId: thread,
+      turnId: turn,
+    });
+    await client.callTool({
+      name: "peer_stage",
+      arguments: { text: "fixture draft" },
+      _meta: { threadId: thread },
+    });
+    assert.equal(requests().at(-1).params.peer_caller, null);
+    assert.ok(requests().every((r) => r.params.name === "peer_stage"));
+  } finally {
+    await client.close();
+  }
+});

@@ -167,9 +167,25 @@ fn handle(
     }
     if HOST_METHODS.contains(&method) {
         if method == "host_tools" {
-            return Ok(AgentMessages::tools(
-                published.as_deref().unwrap_or(&Value::Null),
-            ));
+            let mut result = AgentMessages::tools(published.as_deref().unwrap_or(&Value::Null));
+            if !app.state::<crate::AppState>().demo {
+                if let Ok(root) = agent_hud_runtime::local_tools_directory() {
+                    if let Some(list) = result["tools"].as_array_mut() {
+                        list.extend(crate::peer_review::agent_drafts::tools(&root));
+                    }
+                }
+            }
+            return Ok(result);
+        }
+        if crate::peer_review::agent_drafts::answers(&params) {
+            if app.state::<crate::AppState>().demo {
+                return Err("Peer mailbox disabled in demo".into());
+            }
+            return crate::peer_review::agent_drafts::call(
+                &agent_hud_runtime::local_tools_directory()?,
+                &params,
+                published.as_deref().ok_or("Application data loading")?,
+            );
         }
         let plugin = app.state::<super::deepseek_plugin::DeepSeekPlugin>();
         let data = agent_hud_runtime::local_tools_directory().ok();

@@ -6,6 +6,7 @@ pub(super) fn confirm(
     app: &tauri::AppHandle,
     operation: &str,
     message: &Envelope,
+    origin: Option<serde_json::Value>,
 ) -> Result<bool, String> {
     let title = match operation {
         "publish" => "Publish this reviewed peer message?",
@@ -26,6 +27,15 @@ pub(super) fn confirm(
         message.msg_id,
         message.text
     );
+    let details = match origin {
+        Some(origin) => format!(
+            "Local initiating session: {}/{}\n{}",
+            origin["client"].as_str().unwrap_or("unknown"),
+            origin["session_id"].as_str().unwrap_or("unknown"),
+            details
+        ),
+        None => details,
+    };
     confirm_text(app, title, details)
 }
 
