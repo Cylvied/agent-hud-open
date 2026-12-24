@@ -69,6 +69,13 @@ pub fn app_ancestors(pid: u32) -> Vec<u32> {
     os::app_ancestors(pid)
 }
 
+/// Strict local process identity (PID plus exact kernel creation stamp).
+/// No value when the process is gone or cannot be read. This is not the
+/// permissive liveness helper used by the UI's process registry.
+pub fn peer_process_stamp(pid: u32) -> Option<String> {
+    os::process_stamp(pid)
+}
+
 /// The program client hooks run: this executable, or on Linux the AppImage it
 /// was started from, whose temporary mount changes with every launch (Open #11).
 pub fn launched_executable() -> std::io::Result<std::path::PathBuf> {

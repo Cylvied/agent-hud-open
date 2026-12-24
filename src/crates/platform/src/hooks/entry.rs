@@ -228,6 +228,15 @@ pub(super) fn handle_around(
         super::completion::bound(&mut event);
         let turn = matches!(event.kind.as_str(), "session-observation" | "completion")
             && crate::delivery::Provider::parse(source).is_some_and(|p| p.uses_hook_channel());
+        // Only Codex's turn-scoped origin callback can provide this separate
+        // peer-draft proof; generic observation PIDs are unchanged.
+        if event.kind == "origin" && source == "codex" {
+            if let Some(proof) =
+                super::origins::codex_peer_event(&event, &payload, home.as_deref(), &env, parents)
+            {
+                event.data["codexPeerCaller"] = proof;
+            }
+        }
         let parents = if turn { parents() } else { Vec::new() };
         super::completion::mark_stop(&mut event, &parents);
         // The processes the client ran this hook from: the one that also
@@ -349,6 +358,43 @@ mod tests {
             .filter_map(|entry| std::fs::read(entry.path()).ok())
             .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
             .collect()
+    }
+
+    #[test]
+    fn codex_origin_payload_cannot_assert_its_own_process_proof() {
+        use std::collections::HashMap;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let args = [
+            "agent-hud".to_owned(),
+            "--session-origin-hook".to_owned(),
+            "codex".to_owned(),
+        ];
+        let input=serde_json::to_vec(&json!({"session_id":"10000000-0000-4000-8000-000000000001","turn_id":"30000000-0000-4000-8000-000000000001","hook_event_name":"UserPromptSubmit","cwd":"/w","pids":[42],"codexPeerCaller":{"pid":42,"stamp":"payload","turnId":"30000000-0000-4000-8000-000000000001"}})).unwrap();
+        let mut out = vec![];
+        assert_eq!(
+            handle_around(
+                &args,
+                &data,
+                &input,
+                &mut out,
+                Around {
+                    env: HashMap::new(),
+                    home: Some(root.path().to_path_buf()),
+                    parents: &Vec::new
+                }
+            ),
+            0
+        );
+        let records: Vec<Value> = std::fs::read_dir(data.join("hooks/inbox"))
+            .unwrap()
+            .flatten()
+            .filter_map(|f| serde_json::from_slice(&std::fs::read(f.path()).ok()?).ok())
+            .collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["kind"], "origin");
+        assert!(records[0]["data"]["codexPeerCaller"].is_null());
+        assert!(records[0]["data"]["pids"].is_null());
     }
 
     #[test]

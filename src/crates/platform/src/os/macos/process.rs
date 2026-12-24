@@ -217,6 +217,18 @@ pub(crate) fn process_stamp(pid: u32) -> Option<String> {
     Some(format!("{pid}@{seconds}.{micros:06}"))
 }
 
+/// Bind the currently observed executable to one unchanged process birth.
+pub(crate) fn peer_process_image_stamp(pid: u32, expected: &std::path::Path) -> Option<String> {
+    let stamp = process_stamp(pid)?;
+    let image = executable_path(i32::try_from(pid).ok()?)?
+        .canonicalize()
+        .ok()?;
+    if image != expected.canonicalize().ok()? || process_stamp(pid).as_deref() != Some(&stamp) {
+        return None;
+    }
+    Some(stamp)
+}
+
 /// Whether the stdin and stdout of the process on `pid` are terminals, as
 /// that process's own `isatty` would answer: both are open on a `/dev/tty…`
 /// character device. False for a process of another user.
@@ -310,6 +322,15 @@ mod tests {
         let own = std::process::id();
         let stamp = process_stamp(own).unwrap();
         assert_eq!(process_stamp(own), Some(stamp.clone()));
+        let executable = std::env::current_exe().unwrap();
+        assert_eq!(
+            peer_process_image_stamp(own, &executable),
+            Some(stamp.clone())
+        );
+        assert_eq!(
+            peer_process_image_stamp(own, std::path::Path::new("/usr/bin/true")),
+            None
+        );
         assert!(stamp.starts_with(&format!("{own}@")));
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")

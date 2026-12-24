@@ -161,6 +161,75 @@ pub(super) fn note_turn(
     let session = (&*event.source, &*event.session_id);
     let _ = super::note_turn(data, session, noted(hook), event.at_ms);
 }
+pub(super) fn codex_peer_event(
+    event: &HookEvent,
+    payload: &Value,
+    home: Option<&Path>,
+    env: &HashMap<String, String>,
+    parents: &dyn Fn() -> Vec<ProcessAncestor>,
+) -> Option<Value> {
+    if event.source != "codex"
+        || event.kind != "origin"
+        || payload["hook_event_name"] != "UserPromptSubmit"
+        || !payload["agent_id"].is_null()
+        || !payload["agent_type"].is_null()
+        || !payload["agent_transcript_path"].is_null()
+    {
+        return None;
+    }
+    codex_peer_caller(
+        home?,
+        env,
+        &parents(),
+        &event.session_id,
+        payload["turn_id"].as_str()?,
+    )
+}
+
+/// Capture a Codex peer caller only from the kernel-observed native program
+/// that launched the approved UserPromptSubmit hook, never from a payload PID
+/// or from a shared GUI/terminal ancestor. The turn id is provided by Codex's
+/// official turn-scoped hook; a missing id cannot establish this evidence.
+pub(super) fn codex_peer_caller(
+    home: &Path,
+    env: &HashMap<String, String>,
+    parents: &[ProcessAncestor],
+    session: &str,
+    turn: &str,
+) -> Option<Value> {
+    let canonical = |id: &str| uuid::Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id);
+    if !canonical(session) || !canonical(turn) {
+        return None;
+    }
+    let agent = agent_of("codex")?;
+    with_parents(agent, Some(home), env, parents, |caller| {
+        let first = caller.ancestors.first()?;
+        let native = caller.nearest(agent_hud_agents::codex::process::PROGRAM)?;
+        let pid = first.pid?;
+        if native.pid != Some(pid) {
+            return None;
+        }
+        // `looked` includes missing/unusable candidates. Require a resolved
+        // path actually found by the existing installed-program discovery.
+        let resolved = first.executable.canonicalize().ok()?;
+        let installed =
+            crate::installs::programs(home, env, agent_hud_agents::codex::process::PROGRAM);
+        if !installed
+            .found
+            .iter()
+            .any(|p| p.path.canonicalize().ok().as_ref() == Some(&resolved))
+        {
+            return None;
+        }
+        let origin = agent_hud_agents::codex::process::origin(caller, session);
+        if !matches!(origin.host, "cli" | "desktop" | "daemon") {
+            return None;
+        }
+        let stamp = crate::os::peer_process_image_stamp(pid, &first.executable)?;
+        Some(json!({"pid":pid,"stamp":stamp,"turnId":turn}))
+    })
+}
+
 pub(super) fn origin(
     source: &str,
     session: &str,

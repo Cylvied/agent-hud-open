@@ -76,13 +76,27 @@ fn verified_caller(c: &Config, params: &Value, snapshot: &Value) -> Result<Calle
         .and_then(|p| u32::try_from(p).ok())
         .filter(|p| *p > 0)
         .ok_or("Peer caller process unavailable")?;
-    let ancestry: Vec<_> = std::iter::once(parent)
-        .chain(agent_hud_runtime::app_ancestors(parent))
-        .collect();
-    match_snapshot(&caller, snapshot, &ancestry)?;
+    if caller.client == "codex" {
+        let stamp = agent_hud_platform::peer_process_stamp(parent)
+            .ok_or("Peer caller process unavailable")?;
+        match_codex_snapshot(
+            &caller,
+            snapshot,
+            raw["turnId"]
+                .as_str()
+                .ok_or("Peer caller turn unavailable")?,
+            parent,
+            &stamp,
+        )?;
+    } else {
+        let ancestry: Vec<_> = std::iter::once(parent)
+            .chain(agent_hud_runtime::app_ancestors(parent))
+            .collect();
+        match_snapshot(&caller, snapshot, &ancestry)?;
+    }
     Ok(caller)
 }
-fn match_snapshot(caller: &Caller, snapshot: &Value, ancestry: &[u32]) -> Result<()> {
+fn exact_root<'a>(caller: &Caller, snapshot: &'a Value) -> Result<&'a Value> {
     let generated = snapshot["generatedAt"]
         .as_str()
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
@@ -102,6 +116,70 @@ fn match_snapshot(caller: &Caller, snapshot: &Value, ancestry: &[u32]) -> Result
     if found.next().is_some()
         || row["archived"] == true
         || row.get("parentId") != Some(&Value::Null)
+    {
+        return Err("Peer caller session not verified".into());
+    }
+    Ok(row)
+}
+fn match_codex_snapshot(
+    caller: &Caller,
+    snapshot: &Value,
+    turn: &str,
+    parent: u32,
+    stamp: &str,
+) -> Result<()> {
+    let row = exact_root(caller, snapshot)?;
+    let proof = &row["codexPeerCaller"];
+    let parse = |v: &Value| {
+        v.as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp_millis())
+    };
+    let at = parse(&proof["at"]).ok_or("Codex UserPromptSubmit evidence unavailable")?;
+    let began =
+        parse(&row["liveFacts"]["turnStartedAt"]).ok_or("Codex live turn evidence unavailable")?;
+    if caller.client != "codex"
+        || !protocol::id(turn)
+        || stamp.is_empty()
+        || parent == 0
+        || row["state"] != "running"
+        || row["liveFacts"]["turnId"] != turn
+        || proof["turnId"] != turn
+        || proof["pid"].as_u64() != Some(u64::from(parent))
+        || proof["stamp"].as_str() != Some(stamp)
+        || !(0..=600_000).contains(&now().saturating_sub(at))
+        || at.abs_diff(began) > 30_000
+    {
+        return Err("Codex peer caller exact turn/process evidence not verified".into());
+    }
+    // A shared native server can host multiple root threads. Refuse when the
+    // snapshot names another live root with the same process evidence; never
+    // choose a thread based on a shared process alone.
+    if snapshot["sessions"].as_array().is_some_and(|rows| {
+        rows.iter().any(|s| {
+            s["source"] == "codex"
+                && s["id"] != row["id"]
+                && s["state"] == "running"
+                && s["codexPeerCaller"]["pid"] == proof["pid"]
+                && s["codexPeerCaller"]["stamp"] == proof["stamp"]
+        })
+    }) {
+        return Err("Codex shared native process has ambiguous active root sessions".into());
+    }
+    // Known active subagent rows cannot share this root's peer allowance. The
+    // native metadata must still identify the root exactly, never a child id.
+    if snapshot["sessions"].as_array().is_some_and(|rows| {
+        rows.iter().any(|s| {
+            s["source"] == "codex" && s["parentId"] == row["id"] && s["state"] == "running"
+        })
+    }) {
+        return Err("Codex root has an ambiguous active subagent".into());
+    }
+    Ok(())
+}
+fn match_snapshot(caller: &Caller, snapshot: &Value, ancestry: &[u32]) -> Result<()> {
+    let row = exact_root(caller, snapshot)?;
+    if caller.client == "codex"
         || !(row["hooks"]["state"] == "running" || row["state"] == "running")
         || !row["hooks"]["pids"].as_array().is_some_and(|pids| {
             pids.iter().any(|pid| {

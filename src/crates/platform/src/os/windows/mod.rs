@@ -43,7 +43,8 @@ pub(crate) use engines::{
     discovered_executable, engine_executable, engine_path, engine_places, executable_dirs,
 };
 pub(crate) use process::{
-    codex_cli_on_port, parent_processes, process_runs, process_stamp, process_start, terminal_io,
+    codex_cli_on_port, parent_processes, peer_process_image_stamp, process_runs, process_stamp,
+    process_start, terminal_io,
 };
 pub(crate) use shell_path::{same_path, shell_reading};
 pub(crate) use shims::engine_command;

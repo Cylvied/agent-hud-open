@@ -88,3 +88,31 @@ test("peer AGY requires exact launcher, exact qualified session, no cross-client
     null,
   );
 });
+
+test("peer Codex explicitly identified subagent cannot inherit root caller identity", () => {
+  const thread = "10000000-0000-4000-8000-000000000001",
+    turn = "30000000-0000-4000-8000-000000000001";
+  assert.equal(
+    peerCaller(
+      {
+        agent_id: "child",
+        "x-codex-turn-metadata": { thread_id: thread, turn_id: turn },
+      },
+      "codex",
+    ),
+    null,
+  );
+  assert.equal(
+    peerCaller(
+      {
+        "x-codex-turn-metadata": {
+          thread_id: thread,
+          turn_id: turn,
+          parent_thread_id: "parent",
+        },
+      },
+      "codex",
+    ),
+    null,
+  );
+});

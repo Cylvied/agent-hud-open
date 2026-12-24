@@ -168,6 +168,33 @@ impl HookEvidence {
                     moved.unwrap_or_else(|| origin.data["navigationTarget"].clone());
             }
         }
+        // Do not turn origin evidence into generic hook pids. The peer-draft
+        // gate gets a short-lived, distinct proof for this exact live turn.
+        if session["source"] == "codex"
+            && session.get("parentId") == Some(&Value::Null)
+            && session["state"] == "running"
+        {
+            if let Some(origin) = entry
+                .origin
+                .as_ref()
+                .filter(|e| valid(e, now, 600_000) && e.data["eventName"] == "UserPromptSubmit")
+            {
+                let proof = &origin.data["codexPeerCaller"];
+                if proof["turnId"].is_string()
+                    && proof["turnId"] == session["liveFacts"]["turnId"]
+                    && proof["pid"]
+                        .as_u64()
+                        .is_some_and(|p| p > 0 && p <= u32::MAX as u64)
+                    && proof["stamp"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 128)
+                    && date(&session["liveFacts"]["turnStartedAt"])
+                        .is_some_and(|began| origin.at_ms.abs_diff(began) <= 30_000)
+                {
+                    session["codexPeerCaller"] = json!({"pid":proof["pid"],"stamp":proof["stamp"],"turnId":proof["turnId"],"at":iso(origin.at_ms)});
+                }
+            }
+        }
         let log_event = date(&session["liveFacts"]["lastEventAt"]);
         let last_event = log_event.or_else(|| date(&session["updatedAt"]));
         if let Some(observed) = entry.observation.as_ref().filter(|e| {

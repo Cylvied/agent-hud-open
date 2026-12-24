@@ -27,6 +27,16 @@ const genericKeys = ["threadId", "thread_id"] as const;
 const agyKey = "antigravity.google/conversation_id";
 const turnKey = "x-codex-turn-metadata";
 const otherClients = ["ai.opencode/sessionID"] as const;
+const subagentKeys = [
+  "agent_id",
+  "agentId",
+  "subagent_id",
+  "subagentId",
+  "parent_thread_id",
+  "parentThreadId",
+] as const;
+const subagentNamed = (value: Record<string, unknown>) =>
+  subagentKeys.some((key) => present(value, key) && value[key] != null);
 
 export function peerCaller(
   meta: Record<string, unknown> | undefined,
@@ -35,7 +45,7 @@ export function peerCaller(
   if (!record(meta) || !meta) return null;
   if (otherClients.some((key) => present(meta, key))) return null;
   if (startedBy === "codex") {
-    if (present(meta, agyKey)) return null;
+    if (present(meta, agyKey) || subagentNamed(meta)) return null;
     let raw = meta[turnKey];
     if (typeof raw === "string") {
       try {
@@ -45,7 +55,12 @@ export function peerCaller(
       }
     }
     const turn = record(raw);
-    if (!turn || !canonicalId(turn.thread_id) || !canonicalId(turn.turn_id))
+    if (
+      !turn ||
+      subagentNamed(turn) ||
+      !canonicalId(turn.thread_id) ||
+      !canonicalId(turn.turn_id)
+    )
       return null;
     const thread = turn.thread_id;
     if (

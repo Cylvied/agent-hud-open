@@ -202,3 +202,44 @@ fn completed_observation_keeps_its_recorded_outcome_after_heartbeat_age() {
     assert_eq!(rows[0]["liveFacts"]["outcome"], "completed");
     assert_eq!(rows[0]["liveFacts"]["endedAt"], iso(at));
 }
+
+#[test]
+fn codex_peer_origin_is_distinct_and_bound_to_the_current_turn() {
+    let at = 1_792_470_000_000i64;
+    let id = "10000000-0000-4000-8000-000000000001";
+    let turn = "30000000-0000-4000-8000-000000000001";
+    let origin = HookEvent {
+        source: "codex".into(),
+        session_id: id.into(),
+        kind: "origin".into(),
+        at_ms: at,
+        data: json!({"eventName":"UserPromptSubmit","hostVerified":true,"host":"cli","codexPeerCaller":{"pid":20,"stamp":"20@creation","turnId":turn}}),
+    };
+    let mut evidence = HookEvidence::default();
+    assert!(evidence.ingest(&[origin.clone()], at));
+    let original = json!({"source":"codex","id":id,"parentId":null,"state":"running","updatedAt":iso(at),"liveFacts":{"turnId":turn,"turnStartedAt":iso(at),"lastEventAt":iso(at)}});
+    let apply = |mut session: Value, now: i64| {
+        evidence.overlay(&mut session, now, None, None);
+        session
+    };
+    let shown = apply(original.clone(), at + 1000);
+    assert_eq!(shown["codexPeerCaller"]["pid"], 20);
+    assert!(shown["hooks"].is_null());
+    let mut wrong = original.clone();
+    wrong["liveFacts"]["turnId"] = json!("different");
+    assert!(apply(wrong, at + 1000)["codexPeerCaller"].is_null());
+    wrong = original.clone();
+    wrong["state"] = json!("idle");
+    assert!(apply(wrong, at + 1000)["codexPeerCaller"].is_null());
+    wrong = original.clone();
+    wrong["parentId"] = json!("parent");
+    assert!(apply(wrong, at + 1000)["codexPeerCaller"].is_null());
+    assert!(apply(original.clone(), at + 600_001)["codexPeerCaller"].is_null());
+    let mut later = origin;
+    later.at_ms += 1000;
+    later.data["eventName"] = json!("SessionStart");
+    assert!(evidence.ingest(&[later], at + 1000));
+    let mut session = original;
+    evidence.overlay(&mut session, at + 2000, None, None);
+    assert!(session["codexPeerCaller"].is_null());
+}

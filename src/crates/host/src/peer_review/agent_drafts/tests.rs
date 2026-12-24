@@ -155,7 +155,8 @@ fn guarded_host_entry_disabled_and_wrong_identity_fail_closed() {
     let c = fixture(&root, &shared);
     let caller = &c.allowed_callers[0];
     let args = json!({"name":"peer_stage","arguments":{"request_id":"20000000-0000-4000-8000-000000000002","text":"guarded entry"},"peer_caller":{"client":"codex","sessionId":caller.session_id,"turnId":"30000000-0000-4000-8000-000000000001"},"parent":std::process::id()});
-    let snap = json!({"mode":"live","generatedAt":chrono::Utc::now().to_rfc3339(),"sessions":[{"source":"codex","id":caller.session_id,"parentId":null,"hooks":{"state":"running","pids":[std::process::id()]}}]});
+    let stamp = agent_hud_platform::peer_process_stamp(std::process::id()).unwrap();
+    let snap = codex_snapshot(caller, std::process::id(), &stamp);
     assert_eq!(tools(&root).len(), 3);
     let mut invalid = args.clone();
     invalid["peer_caller"] = Value::Null;
@@ -170,19 +171,56 @@ fn guarded_host_entry_disabled_and_wrong_identity_fail_closed() {
     assert_eq!(call(&root, &args, &snap).unwrap()["status"], "pending");
     assert!(!shared.exists()); // transport unavailable yet stage remains local-only
 }
+fn codex_snapshot(caller: &Caller, pid: u32, stamp: &str) -> Value {
+    let at = chrono::Utc::now().to_rfc3339();
+    json!({"mode":"live","generatedAt":at,"sessions":[{"source":"codex","id":caller.session_id,"parentId":null,"state":"running","liveFacts":{"turnId":"30000000-0000-4000-8000-000000000001","turnStartedAt":at},"codexPeerCaller":{"pid":pid,"stamp":stamp,"turnId":"30000000-0000-4000-8000-000000000001","at":at}}]})
+}
 #[test]
-fn caller_snapshot_requires_exact_root_and_matching_process() {
+fn caller_snapshot_requires_exact_root_turn_and_native_process_stamp() {
     let caller = Caller {
         client: "codex".into(),
         session_id: "10000000-0000-4000-8000-000000000001".into(),
     };
-    let mut snap = json!({"mode":"live","generatedAt":chrono::Utc::now().to_rfc3339(),"sessions":[{"source":"codex","id":caller.session_id,"parentId":null,"hooks":{"state":"running","pids":[10]}}]});
-    assert!(match_snapshot(&caller, &snap, &[10]).is_ok());
-    assert!(match_snapshot(&caller, &snap, &[11]).is_err());
-    snap["sessions"][0]["parentId"] = json!("parent");
-    assert!(match_snapshot(&caller, &snap, &[10]).is_err());
-    snap["sessions"][0]["parentId"] = Value::Null;
-    let duplicate = snap["sessions"][0].clone();
-    snap["sessions"].as_array_mut().unwrap().push(duplicate);
-    assert!(match_snapshot(&caller, &snap, &[10]).is_err());
+    let turn = "30000000-0000-4000-8000-000000000001";
+    let snap = codex_snapshot(&caller, 10, "10@stamp");
+    let check = |s: &Value| match_codex_snapshot(&caller, s, turn, 10, "10@stamp");
+    assert!(check(&snap).is_ok());
+    assert!(match_codex_snapshot(&caller, &snap, turn, 11, "10@stamp").is_err());
+    assert!(match_codex_snapshot(&caller, &snap, turn, 10, "10@new_stamp").is_err());
+    assert!(match_codex_snapshot(
+        &caller,
+        &snap,
+        "30000000-0000-4000-8000-000000000002",
+        10,
+        "10@stamp"
+    )
+    .is_err());
+    let mut bad = snap.clone();
+    bad["sessions"][0]["codexPeerCaller"] = Value::Null;
+    bad["sessions"][0]["hooks"] = json!({"pids":[10],"state":"running"});
+    assert!(check(&bad).is_err());
+    bad = snap.clone();
+    bad["sessions"][0]["codexPeerCaller"]["at"] =
+        json!((chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339());
+    assert!(check(&bad).is_err());
+    bad = snap.clone();
+    bad["sessions"][0]["parentId"] = json!("parent");
+    assert!(check(&bad).is_err());
+    bad = snap.clone();
+    bad["sessions"][0]["state"] = json!("idle");
+    assert!(check(&bad).is_err());
+    bad = snap.clone();
+    let duplicate = bad["sessions"][0].clone();
+    bad["sessions"].as_array_mut().unwrap().push(duplicate);
+    assert!(check(&bad).is_err());
+    bad = snap.clone();
+    bad["sessions"].as_array_mut().unwrap().push(
+        json!({"source":"codex","id":"child","parentId":caller.session_id,"state":"running"}),
+    );
+    assert!(check(&bad).is_err());
+    bad = snap.clone();
+    let mut other = bad["sessions"][0].clone();
+    other["id"] = json!("other-root");
+    bad["sessions"].as_array_mut().unwrap().push(other);
+    assert!(check(&bad).is_err());
 }

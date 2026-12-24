@@ -82,6 +82,11 @@ pub(crate) fn process_stamp(pid: u32) -> Option<String> {
     Some(format!("{pid}@{}@{}", started_ticks(&stat)?, boot.trim()))
 }
 
+/// No verified native Codex parent/image capture on this platform yet.
+pub(crate) fn peer_process_image_stamp(_pid: u32, _expected: &std::path::Path) -> Option<String> {
+    None
+}
+
 /// The start in a process's `stat`: its 22nd field. The second, its name in
 /// brackets, may hold spaces and brackets of its own.
 fn started_ticks(stat: &str) -> Option<u64> {
