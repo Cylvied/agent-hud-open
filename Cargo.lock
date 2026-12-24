@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "agent-hud-hud",
  "agent-hud-messaging",
+ "agent-hud-platform",
  "agent-hud-runtime",
  "agent-hud-share",
  "base64 0.22.1",

@@ -24,7 +24,18 @@ type Envelope = {
 type Entry = {
   direction: "inbound" | "outbound";
   status: string;
+  native_status?: string | null;
   envelope: Envelope;
+};
+type Target = { client: string; session_id: string; thread_id: string };
+type NativePreview = {
+  id: string;
+  sig: string;
+  target: Target;
+  from_host: string;
+  from_alias: string;
+  exact_text: string;
+  reply_to: string | null;
 };
 type State = {
   enabled: boolean;
@@ -35,6 +46,7 @@ type State = {
   peer_host?: string;
   peer_alias?: string;
   rows?: Entry[];
+  approved_target?: Target | null;
 };
 
 export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
@@ -46,6 +58,26 @@ export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
   const [text, setText] = useState("");
   const [parent, setParent] = useState<string | null>(null);
   const [review, setReview] = useState<Entry | null>(null);
+  const [nativeReview, setNativeReview] = useState<NativePreview | null>(null);
+  async function prepareNative(entry: Entry) {
+    if (busy || !isTauri()) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      setNativeReview(
+        await invoke<NativePreview>("native_peer_review", {
+          method: "prepare_native_delivery",
+          params: { id: entry.envelope.msg_id, sig: entry.envelope.sig },
+        }),
+      );
+    } catch (e) {
+      setError(String(e));
+      setNativeReview(null);
+    } finally {
+      setBusy(false);
+    }
+  }
   async function call(method: string, params: Record<string, unknown> = {}) {
     if (busy || !isTauri()) return;
     setBusy(true);
@@ -53,16 +85,37 @@ export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
     setNotice("");
     try {
       if (method !== "state") {
-        const result = await invoke<{ status?: string; peer_receipt?: string }>(
-          "native_peer_review",
-          { method, params },
-        );
-        if (result.status === "unknown" || result.peer_receipt === "unknown")
+        const result = await invoke<{
+          status?: string;
+          peer_receipt?: string;
+          local_path?: string;
+          row?: Entry;
+        }>("native_peer_review", { method, params });
+        if (
+          result.status === "unknown" ||
+          result.status === "native_unknown" ||
+          result.peer_receipt === "unknown"
+        )
           setNotice(
             t(
               "Delivery is uncertain. Do not retry this message.",
               "投递结果不明，不要重试此条消息。",
             ),
+          );
+        if (method === "stage" && result.row) {
+          setState((current) =>
+            current
+              ? { ...current, rows: [...(current.rows ?? []), result.row!] }
+              : current,
+          );
+          setText("");
+          setParent(null);
+          setReview(null);
+          return;
+        }
+        if (result.status === "native_prepared")
+          setNotice(
+            `${t("Local reviewed handoff saved for manual use", "已保存本机人工接续资料")} · ${result.local_path ?? ""}`,
           );
       }
       setState(
@@ -75,7 +128,10 @@ export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
         setText("");
         setParent(null);
       }
-      if (method !== "state") setReview(null);
+      if (method !== "state") {
+        setReview(null);
+        setNativeReview(null);
+      }
     } catch (e) {
       setError(String(e));
       setReview(null);
@@ -189,7 +245,12 @@ export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
                   key={`${entry.direction}:${e.msg_id}`}
                   title={`${e.from_host}/${e.from_alias} → ${e.to_host}/${e.to_alias}`}
                   subtitle={`${e.msg_id}${e.reply_to ? ` · reply to ${e.reply_to}` : ""}`}
-                  tag={<Pill>{entry.status}</Pill>}
+                  tag={
+                    <Pill>
+                      {entry.status}
+                      {entry.native_status ? ` · ${entry.native_status}` : ""}
+                    </Pill>
+                  }
                   below={
                     <pre
                       style={{
@@ -202,6 +263,33 @@ export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
                     </pre>
                   }
                 >
+                  {entry.direction === "inbound" &&
+                    entry.status === "accepted" &&
+                    state.approved_target &&
+                    !entry.native_status && (
+                      <Button
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => void prepareNative(entry)}
+                      >
+                        {t("Review local handoff", "审核本机接续")}
+                      </Button>
+                    )}
+                  {entry.native_status === "native_unknown" &&
+                    state.approved_target?.client === "codex" && (
+                      <Button
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() =>
+                          void call("recover_native_receipt", {
+                            id: e.msg_id,
+                            sig: e.sig,
+                          })
+                        }
+                      >
+                        {t("Read existing receipt", "读取已有回执")}
+                      </Button>
+                    )}
                   {entry.status === "pending" && (
                     <Button disabled={busy} onClick={() => setReview(entry)}>
                       {t("Review", "审核")}
@@ -224,6 +312,46 @@ export function PeerReviewPane({ snapshot }: SettingsPaneProps) {
               );
             })}
           </Section>
+          {nativeReview && (
+            <Section
+              title={t("Confirm this exact local handoff", "确认此次本机接续")}
+              footer={t(
+                "A separate native confirmation is required. A queued result is not agent consumption; a prepared file requires manual action.",
+                "还需要一次原生确认。已入队不代表代理已处理；本机资料需要人工操作。",
+              )}
+            >
+              <Row
+                title={`${nativeReview.target.client} / ${nativeReview.target.session_id}`}
+                subtitle={`Thread: ${nativeReview.target.thread_id} · ${nativeReview.from_host}/${nativeReview.from_alias}`}
+                below={
+                  <pre
+                    style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                  >
+                    {nativeReview.exact_text}
+                  </pre>
+                }
+              >
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => setNativeReview(null)}
+                >
+                  {t("Cancel", "取消")}
+                </Button>
+                <Button
+                  disabled={busy}
+                  onClick={() =>
+                    void call("confirm_native_delivery", {
+                      id: nativeReview.id,
+                      sig: nativeReview.sig,
+                    })
+                  }
+                >
+                  {t("Confirm local handoff", "确认本机接续")}
+                </Button>
+              </Row>
+            </Section>
+          )}
           {review && (
             <Section
               title={

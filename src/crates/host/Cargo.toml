@@ -21,6 +21,7 @@ uuid = { version = "1", features = ["v4"] }
 toml = "=1.1.8"
 serde.workspace = true
 agent-hud-messaging.workspace = true
+agent-hud-platform.workspace = true
 agent-hud-runtime.workspace = true
 agent-hud-share.workspace = true
 agent-hud-hud.workspace = true

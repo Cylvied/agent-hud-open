@@ -1,8 +1,9 @@
 use super::*;
 fn configure(root: &Path, shared: &Path, local: &str, peer: &str) {
     fs::create_dir(root).unwrap();
+    agent_hud_platform::delivery::private_dir(&private_root(root)).unwrap();
     local_write(
-        &root.join("peer-review.json"),
+        &config_path(root),
         &serde_json::to_vec(&json!({
           "enabled":true,"shared_dir":shared,"local_host":local,"local_alias":"review",
           "peer_host":peer,"peer_alias":"review","key_hex":"ab".repeat(32)
@@ -57,7 +58,7 @@ fn human_review_roundtrip_duplicate_and_tamper() {
     let mut changed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     changed["text"] = json!("tamper");
     fs::write(file, serde_json::to_vec(&changed).unwrap()).unwrap();
-    assert!(process(&b, "stage", &json!({"text":"bad","reply_to":id})).is_err());
+    assert!(process(&b, "review", &json!({"id":id,"sig":sig})).is_err());
 }
 #[test]
 fn disabled_no_ledger_and_existing_destination_unknown() {
@@ -68,7 +69,7 @@ fn disabled_no_ledger_and_existing_destination_unknown() {
         process(&root, "state", &json!({})).unwrap()["enabled"],
         false
     );
-    assert!(!root.join("peer-review-ledger").exists());
+    assert!(!ledger_path(&root).exists());
     let shared = tmp.path().join("share");
     fs::create_dir(&shared).unwrap();
     fs::create_dir(shared.join("messages")).unwrap();
@@ -164,7 +165,7 @@ fn correlation_and_exclusive_review_decision() {
         encode(&m).unwrap(),
     )
     .unwrap();
-    let local = root.join("peer-review-ledger");
+    let local = ledger_path(&root);
     mark(&local, &m.msg_id, "decision").unwrap();
     assert!(process(&root, "review", &json!({"id":m.msg_id,"sig":m.sig})).is_err());
     assert!(process(&root, "reject", &json!({"id":m.msg_id,"sig":m.sig})).is_err());
@@ -193,4 +194,51 @@ fn correlation_and_exclusive_review_decision() {
         .iter()
         .any(|r| r["envelope"]["msg_id"] == old.msg_id && r["status"] == "expired"));
     assert!(process(&root, "review", &json!({"id":old.msg_id,"sig":old.sig})).is_err());
+}
+
+#[test]
+fn native_preview_requires_accepted_exact_row_and_bound_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().join("share");
+    fs::create_dir(&shared).unwrap();
+    fs::create_dir(shared.join("messages")).unwrap();
+    fs::create_dir(shared.join("review-receipts")).unwrap();
+    let root = tmp.path().join("root");
+    configure(&root, &shared, "local", "peer");
+    let mut config: Value = serde_json::from_slice(&fs::read(config_path(&root)).unwrap()).unwrap();
+    config["approved_target"] = json!({"client":"codex","session_id":"aaaaaaaa-0000-4000-8000-000000000001","thread_id":"aaaaaaaa-0000-4000-8000-000000000002"});
+    fs::write(config_path(&root), serde_json::to_vec(&config).unwrap()).unwrap();
+    let k = protocol::key(&"ab".repeat(32)).unwrap();
+    let m = Envelope::draft(
+        "peer".into(),
+        "review".into(),
+        "local".into(),
+        "review".into(),
+        "exact reviewed fixture".into(),
+        None,
+        now(),
+        &k,
+    )
+    .unwrap();
+    fs::write(
+        shared.join("messages").join(format!("{}.json", m.msg_id)),
+        encode(&m).unwrap(),
+    )
+    .unwrap();
+    let params = json!({"id":m.msg_id,"sig":m.sig});
+    assert!(native_delivery::preview(&root, &params).is_err());
+    process(&root, "review", &params).unwrap();
+    let p = native_delivery::preview(&root, &params).unwrap();
+    assert!(p
+        .exact_text
+        .contains("Human-reviewed peer message from peer/review"));
+    assert!(p.exact_text.contains(&m.msg_id));
+    assert!(p.exact_text.ends_with("exact reviewed fixture"));
+    assert_eq!(p.target.thread_id, "aaaaaaaa-0000-4000-8000-000000000002");
+    assert!(native_delivery::preview(&root, &json!({"id":m.msg_id,"sig":"wrong"})).is_err());
+    config["approved_target"]["thread_id"] = json!("aaaaaaaa-0000-4000-8000-000000000003");
+    fs::write(config_path(&root), serde_json::to_vec(&config).unwrap()).unwrap();
+    assert_ne!(native_delivery::preview(&root, &params).unwrap(), p);
+    mark(&ledger_path(&root), &m.msg_id, "native-attempt").unwrap();
+    assert!(native_delivery::preview(&root, &params).is_err());
 }

@@ -1,7 +1,13 @@
 //! Opt-in human-reviewed file mailbox. It only stages and reviews text. No
 //! watchers, runtime delivery, network listeners or agent-callable endpoints.
 mod approval;
+mod config;
+mod native_delivery;
 mod protocol;
+mod transport;
+#[cfg(test)]
+use config::private_root;
+use config::{config_at, config_path, init_private, ledger_path, Config};
 use protocol::{Envelope, ReviewReceipt, MAX_ENVELOPE};
 use ring::hmac;
 use serde::Deserialize;
@@ -13,18 +19,6 @@ use std::{
     sync::Mutex,
 };
 use tauri::Manager;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    enabled: bool,
-    shared_dir: PathBuf,
-    local_host: String,
-    local_alias: String,
-    peer_host: String,
-    peer_alias: String,
-    key_hex: String,
-}
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -85,9 +79,14 @@ fn publish(folder: &Path, id: &str, bytes: &[u8]) -> Result<()> {
     let _ = fs::remove_file(&temp);
     result
 }
-fn read_envelope(path: &Path, key: &hmac::Key, at: i64, historical: bool) -> Result<Envelope> {
-    let m: Envelope =
-        serde_json::from_slice(&read(path, MAX_ENVELOPE)?).map_err(|_| "Invalid peer envelope")?;
+fn decode_envelope(
+    raw: &[u8],
+    id: &str,
+    key: &hmac::Key,
+    at: i64,
+    historical: bool,
+) -> Result<Envelope> {
+    let m: Envelope = serde_json::from_slice(raw).map_err(|_| "Invalid peer envelope")?;
     m.verify(
         key,
         if historical {
@@ -96,10 +95,25 @@ fn read_envelope(path: &Path, key: &hmac::Key, at: i64, historical: bool) -> Res
             at
         },
     )?;
-    if path.file_stem().and_then(|s| s.to_str()) != Some(m.msg_id.as_str()) {
+    if m.msg_id != id {
         return Err("Peer ID mismatch".into());
     }
     Ok(m)
+}
+fn read_envelope(path: &Path, key: &hmac::Key, at: i64, historical: bool) -> Result<Envelope> {
+    let id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid peer filename")?;
+    decode_envelope(&read(path, MAX_ENVELOPE)?, id, key, at, historical)
+}
+fn remote_envelope(
+    remote: &transport::Remote,
+    id: &str,
+    key: &hmac::Key,
+    at: i64,
+) -> Result<Envelope> {
+    decode_envelope(&remote.get(transport::MESSAGES, id)?, id, key, at, false)
 }
 fn envelope(path: &Path, key: &hmac::Key, at: i64) -> Result<Envelope> {
     read_envelope(path, key, at, false)
@@ -115,61 +129,6 @@ fn correlate_reply(m: &Envelope, c: &Config, local: &Path, key: &hmac::Key, at: 
         }
     }
     Ok(())
-}
-impl Config {
-    fn route(&self, m: &Envelope, incoming: bool) -> bool {
-        let local = (&self.local_host, &self.local_alias);
-        let peer = (&self.peer_host, &self.peer_alias);
-        let (from, to) = if incoming {
-            (peer, local)
-        } else {
-            (local, peer)
-        };
-        (&m.from_host, &m.from_alias) == from && (&m.to_host, &m.to_alias) == to
-    }
-}
-fn config_at(path: &Path) -> Result<Option<Config>> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_err(e)),
-        Ok(m) => {
-            if !m.is_file() || m.file_type().is_symlink() {
-                return Err("Invalid private peer configuration".into());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if m.permissions().mode() & 0o077 != 0 {
-                    return Err("Peer configuration must be owner-only".into());
-                }
-            }
-        }
-    }
-    let c: Config = serde_json::from_slice(&read(path, 16 * 1024)?)
-        .map_err(|_| "Invalid private peer configuration")?;
-    if !c.enabled {
-        return Ok(None);
-    }
-    if ![&c.local_host, &c.local_alias, &c.peer_host, &c.peer_alias]
-        .iter()
-        .all(|s| protocol::alias(s))
-        || c.local_host == c.peer_host
-    {
-        return Err("Invalid peer endpoints".into());
-    }
-    Ok(Some(c))
-}
-fn init_private(path: &Path) -> Result<PathBuf> {
-    if !path.exists() {
-        let mut b = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            b.mode(0o700);
-        }
-        b.create(path).map_err(io_err)?;
-    }
-    directory(path)
 }
 fn status(local: &Path, id: &str) -> Result<&'static str> {
     for (suffix, status) in [
@@ -194,7 +153,7 @@ fn mark(local: &Path, id: &str, suffix: &str) -> Result<()> {
 }
 
 fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
-    let config_path = root.join("peer-review.json");
+    let config_path = config_path(root);
     let Some(c) = config_at(&config_path)? else {
         return if method == "state" {
             Ok(json!({"enabled":false,"config_path":config_path}))
@@ -203,19 +162,17 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
         };
     };
     let key = protocol::key(&c.key_hex)?;
-    let local = init_private(&root.join("peer-review-ledger"))?;
-    let shared = directory(&c.shared_dir).map_err(|_| "Dedicated peer mailbox is unavailable. Mount the configured private share before refreshing; no message was sent.")?;
-    // Require a dedicated existing messages subfolder. Never enumerate the
-    // rest of a user's share, and never create a missing remote directory.
-    let remote = directory(&shared.join("messages"))?;
-    let receipts = directory(&shared.join("review-receipts"))?;
-    if remote.parent() != Some(shared.as_path())
-        || receipts.parent() != Some(shared.as_path())
-        || local.starts_with(&shared)
-        || shared.starts_with(&local)
-    {
-        return Err("Mailbox and private ledger must be separate".into());
-    }
+    let local = init_private(&ledger_path(root))?;
+    let remote = if method == "stage" {
+        None
+    } else {
+        Some(transport::Remote::from_config(&c, &local)?)
+    };
+    let remote = || {
+        remote
+            .as_ref()
+            .ok_or("Mailbox not available for this operation".to_string())
+    };
     let at = now();
     let mid = || {
         params["id"]
@@ -232,11 +189,11 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
             }
             let incoming = op != "publish";
             let id = mid()?;
-            let m = envelope(
-                &file(if incoming { &remote } else { &local }, id, "json")?,
-                &key,
-                at,
-            )?;
+            let m = if incoming {
+                remote_envelope(remote()?, id, &key, at)?
+            } else {
+                envelope(&file(&local, id, "json")?, &key, at)?
+            };
             if !c.route(&m, incoming)
                 || status(&local, id)? != "pending"
                 || params["sig"].as_str() != Some(m.sig.as_str())
@@ -250,54 +207,64 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
         }
         "state" => {
             let mut rows = Vec::new();
-            for (folder, incoming) in [(&remote, true), (&local, false)] {
-                for ent in fs::read_dir(folder).map_err(io_err)?.take(1024) {
-                    let ent = ent.map_err(io_err)?;
-                    let path = ent.path();
-                    if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                        continue;
+            let mut candidates = Vec::new();
+            for (id, raw) in remote()?.collect(transport::MESSAGES)? {
+                if let Some(raw) = raw {
+                    if let Ok(m) = decode_envelope(&raw, &id, &key, at, true) {
+                        candidates.push((m, true));
                     }
-                    let Ok(m) = read_envelope(&path, &key, at, true) else {
-                        continue;
+                }
+            }
+            for (n, ent) in fs::read_dir(&local).map_err(io_err)?.enumerate() {
+                if n >= 4096 {
+                    return Err("Private ledger requires archiving".into());
+                }
+                let path = ent.map_err(io_err)?.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                    if let Ok(m) = read_envelope(&path, &key, at, true) {
+                        candidates.push((m, false));
+                    }
+                }
+            }
+            let receipt_rows = remote()?.collect(transport::RECEIPTS)?;
+            for (m, incoming) in candidates {
+                if !c.route(&m, incoming)
+                    || (incoming && correlate_reply(&m, &c, &local, &key, at).is_err())
+                {
+                    continue;
+                }
+                let mut s = status(&local, &m.msg_id)?;
+                // Local review must continue referring to the exact
+                // authenticated row; replacement cannot inherit approval.
+                if incoming && matches!(s, "accepted" | "rejected") {
+                    let suffix = if s == "accepted" {
+                        "reviewed"
+                    } else {
+                        "rejected"
                     };
-                    if !c.route(&m, incoming)
-                        || (incoming && correlate_reply(&m, &c, &local, &key, at).is_err())
+                    if read(&file(&local, &m.msg_id, suffix)?, MAX_ENVELOPE).ok()
+                        != Some(encode(&m)?)
                     {
-                        continue;
+                        s = "unknown";
                     }
-                    let mut s = status(&local, &m.msg_id)?;
-                    // Local review must continue referring to the exact
-                    // authenticated row; replacement cannot inherit approval.
-                    if incoming && matches!(s, "accepted" | "rejected") {
-                        let suffix = if s == "accepted" {
-                            "reviewed"
-                        } else {
-                            "rejected"
-                        };
-                        if read(&file(&local, &m.msg_id, suffix)?, MAX_ENVELOPE).ok()
-                            != Some(encode(&m)?)
-                        {
-                            s = "unknown";
-                        }
-                    }
-                    if !incoming && s == "queued" {
-                        if let Ok(raw) = read(&file(&receipts, &m.msg_id, "json")?, MAX_ENVELOPE) {
-                            if let Ok(r) = serde_json::from_slice::<ReviewReceipt>(&raw) {
-                                if r.verify(&m, &key, at).is_ok() {
-                                    s = if r.status == "accepted" {
-                                        "accepted"
-                                    } else {
-                                        "rejected"
-                                    };
-                                }
+                }
+                if !incoming && s == "queued" {
+                    if let Some(Some(raw)) = receipt_rows.get(&m.msg_id) {
+                        if let Ok(r) = serde_json::from_slice::<ReviewReceipt>(raw) {
+                            if r.verify(&m, &key, at).is_ok() {
+                                s = if r.status == "accepted" {
+                                    "accepted"
+                                } else {
+                                    "rejected"
+                                };
                             }
                         }
                     }
-                    rows.push(json!({"direction":if incoming{"inbound"}else{"outbound"},"status":if m.expires_at_ms<=at{"expired"}else{s},"retained_status":s,"envelope":m}));
                 }
+                rows.push(json!({"direction":if incoming{"inbound"}else{"outbound"},"status":if m.expires_at_ms<=at{"expired"}else{s},"retained_status":s,"native_status":native_delivery::state(&local,&m.msg_id),"envelope":m}));
             }
             Ok(
-                json!({"enabled":true,"local_host":c.local_host,"local_alias":c.local_alias,"peer_host":c.peer_host,"peer_alias":c.peer_alias,"rows":rows}),
+                json!({"enabled":true,"local_host":c.local_host,"local_alias":c.local_alias,"peer_host":c.peer_host,"peer_alias":c.peer_alias,"approved_target":c.approved_target,"rows":rows}),
             )
         }
         "stage" => {
@@ -307,11 +274,16 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
                 .to_owned();
             let reply_to = params["reply_to"].as_str().map(str::to_owned);
             if let Some(parent) = &reply_to {
-                let old = envelope(&file(&remote, parent, "json")?, &key, at)?;
-                if !c.route(&old, true)
-                    || status(&local, parent)? != "accepted"
-                    || read(&file(&local, parent, "reviewed")?, MAX_ENVELOPE)? != encode(&old)?
-                {
+                let old: Envelope = serde_json::from_slice(&read(
+                    &file(&local, parent, "reviewed")?,
+                    MAX_ENVELOPE,
+                )?)
+                .map_err(|_| "Invalid reviewed parent")?;
+                old.verify(&key, at)?;
+                if old.msg_id != *parent {
+                    return Err("Reviewed parent ID mismatch".into());
+                }
+                if !c.route(&old, true) || status(&local, parent)? != "accepted" {
                     return Err("Review original message before preparing a reply".into());
                 }
             }
@@ -326,7 +298,9 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
                 &key,
             )?;
             local_write(&file(&local, &m.msg_id, "json")?, &encode(&m)?)?;
-            Ok(json!({"id":m.msg_id,"status":"pending"}))
+            Ok(
+                json!({"id":m.msg_id,"status":"pending","row":{"direction":"outbound","status":"pending","envelope":m}}),
+            )
         }
         "publish" => {
             let id = mid()?;
@@ -338,7 +312,10 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
                 return Err("Message is no longer pending".into());
             }
             mark(&local, id, "attempt")?; // durable one-shot claim before I/O
-            if publish(&remote, id, &encode(&m)?).is_err() {
+            if remote()?
+                .publish(transport::MESSAGES, id, &encode(&m)?)
+                .is_err()
+            {
                 return Ok(json!({"status":"unknown"}));
             }
             if mark(&local, id, "queued").is_err() {
@@ -348,7 +325,7 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
         }
         "review" | "reject" => {
             let id = mid()?;
-            let m = envelope(&file(&remote, id, "json")?, &key, at)?;
+            let m = remote_envelope(remote()?, id, &key, at)?;
             correlate_reply(&m, &c, &local, &key, at)?;
             if params["sig"].as_str() != Some(m.sig.as_str())
                 || !c.route(&m, true)
@@ -383,7 +360,7 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
             let raw = serde_json::to_vec(&receipt).map_err(|_| "Invalid review receipt")?;
             // Do not retry a potentially published receipt. Local reviewed state
             // remains recorded and visible even when peer acknowledgement fails.
-            let sent = publish(&receipts, id, &raw).is_ok();
+            let sent = remote()?.publish(transport::RECEIPTS, id, &raw).is_ok();
             Ok(json!({"status":result,"peer_receipt":if sent{"queued"}else{"unknown"}}))
         }
         _ => Err("Unknown peer mailbox operation".into()),
@@ -406,6 +383,17 @@ pub(crate) async fn native_peer_review(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = LOCK.lock().map_err(|_| "Peer mailbox lock unavailable")?;
         let root = agent_hud_runtime::local_tools_directory()?;
+        if method == "prepare_native_delivery" {
+            return native_delivery::preview(&root, &params).and_then(|p| {
+                serde_json::to_value(p).map_err(|_| "Invalid native delivery preview".into())
+            });
+        }
+        if method == "confirm_native_delivery" {
+            return native_delivery::confirm_and_submit(&app, &root, &params);
+        }
+        if method == "recover_native_receipt" {
+            return native_delivery::recover(&app, &root, &params);
+        }
         if matches!(method.as_str(), "publish" | "review" | "reject") {
             let preview = process(
                 &root,

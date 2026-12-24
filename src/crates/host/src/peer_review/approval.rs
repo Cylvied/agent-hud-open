@@ -26,6 +26,14 @@ pub(super) fn confirm(
         message.msg_id,
         message.text
     );
+    confirm_text(app, title, details)
+}
+
+pub(super) fn confirm_text(
+    app: &tauri::AppHandle,
+    title: String,
+    details: String,
+) -> Result<bool, String> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     app.run_on_main_thread(move || {
         let _ = tx.send(native(&title, &details));
