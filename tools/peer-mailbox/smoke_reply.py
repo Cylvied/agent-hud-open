@@ -21,6 +21,8 @@ class ReplyGate:
         caller=meta.get('antigravity.google/conversation_id') if isinstance(meta,dict) else None
         row=self.db.execute('SELECT caller_id,envelope,reply FROM inbound_parent WHERE id=?',(parent_id,)).fetchone()
         if not row or caller!=row[0]: raise ValueError('caller_or_parent_denied')
+        delivery=self.db.execute('SELECT status FROM claims WHERE id=?',(parent_id,)).fetchone()
+        if not delivery or delivery[0] not in ('accepted','consumed','replied'):raise ValueError('parent_not_accepted')
         original=json.loads(row[1]); seen=row[2]
         if seen:
             result=json.loads(seen)
