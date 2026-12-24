@@ -17,6 +17,8 @@ def run_once(box,ledger,msg_id,target_alias,conversation_id,invoke=None):
     if str(uuid.UUID(conversation_id)) != conversation_id: raise ValueError('invalid_conversation_id')
     message=box.read(msg_id)
     if message['to_alias']!=target_alias or not MARKER.fullmatch(message['text']):raise ValueError('not_approved_smoke_message')
+    from smoke_reply import ReplyGate
+    ReplyGate(box,ledger).record_parent(message,conversation_id)
     if not ledger.claim(message):return {'status':'unknown' if ledger.status(msg_id)=='queued' else ledger.status(msg_id),'replayed':False}
     prompt=f"Disposable connectivity smoke test only. Reply exactly {message['text']}. Do not call tools, access files, or run commands."
     def official():
