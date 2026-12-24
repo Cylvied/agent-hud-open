@@ -38,7 +38,7 @@ pub(crate) fn tools(root: &Path) -> Vec<Value> {
         return vec![];
     }
     vec![
-        json!({"name":NAMES[0],"description":"Prepare a local draft for a person to review. Does not publish or send to any agent. Use a stable request_id for an identical retry.","readOnly":false,"inputSchema":schema(json!({"request_id":{"type":"string","format":"uuid"},"text":{"type":"string","minLength":1,"maxLength":8192}}), &["request_id","text"])}),
+        json!({"name":NAMES[0],"description":"Prepare a local draft for a person to review. Does not publish or send to any agent. A reply_to is allowed only for a fresh reviewed inbound message explicitly handed to this exact caller. Use a stable request_id for an identical retry.","readOnly":false,"inputSchema":schema(json!({"request_id":{"type":"string","format":"uuid"},"text":{"type":"string","minLength":1,"maxLength":8192},"reply_to":{"type":"string","format":"uuid"}}), &["request_id","text"])}),
         json!({"name":NAMES[1],"description":"Read your own draft's local status. Human review receipts appear only after a person refreshes the app. Does not refresh the network or infer agent consumption.","readOnly":true,"inputSchema":schema(json!({"id":{"type":"string","format":"uuid"}}), &["id"])}),
         json!({"name":NAMES[2],"description":"Read only locally human-reviewed replies correlated to your own draft. Does not refresh or wait for messages.","readOnly":true,"inputSchema":schema(json!({"id":{"type":"string","format":"uuid"}}), &["id"])}),
     ]
@@ -182,6 +182,8 @@ pub(super) fn cache_receipt(local: &Path, m: &Envelope, bytes: &[u8]) -> Result<
 struct Stage {
     request_id: String,
     text: String,
+    #[serde(default)]
+    reply_to: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,7 +198,13 @@ pub(crate) fn call(root: &Path, params: &Value, snapshot: &Value) -> Result<Valu
 }
 fn local_call(root: &Path, c: &Config, caller: &Caller, params: &Value) -> Result<Value> {
     let key = protocol::key(&c.key_hex)?;
-    let local = init_private(&ledger_path(root))?;
+    let ledger = ledger_path(root);
+    let local = if params["name"] == "peer_stage" {
+        init_private(&ledger)?
+    } else {
+        agent_hud_platform::verify_peer_private_path(&ledger, true)?;
+        directory(&ledger)?
+    };
     let at = now();
     let args = params["arguments"].clone();
     match params["name"].as_str() {
@@ -210,6 +218,7 @@ fn local_call(root: &Path, c: &Config, caller: &Caller, params: &Value) -> Resul
                 if record.caller != *caller
                     || record.request_id != args.request_id
                     || record.envelope.text != args.text
+                    || record.envelope.reply_to != args.reply_to
                 {
                     return Err("Conflicting draft request ID".into());
                 }
@@ -239,13 +248,16 @@ fn local_call(root: &Path, c: &Config, caller: &Caller, params: &Value) -> Resul
                     return Err("Too many pending drafts for this caller".into());
                 }
             }
+            if let Some(parent) = args.reply_to.as_deref() {
+                native_delivery::verify_reply_parent(&local, c, caller, parent, &key, at)?;
+            }
             let m = Envelope::draft(
                 c.local_host.clone(),
                 c.local_alias.clone(),
                 c.peer_host.clone(),
                 c.peer_alias.clone(),
                 args.text,
-                None,
+                args.reply_to,
                 at,
                 &key,
             )?;
@@ -277,149 +289,31 @@ fn local_call(root: &Path, c: &Config, caller: &Caller, params: &Value) -> Resul
                     continue;
                 }
                 if let Ok(r) = read_envelope(&path, &key, at, true) {
-                    if r.reply_to.as_deref() == Some(&m.msg_id)
+                    if r.kind == "reply"
+                        && r.reply_to.as_deref() == Some(&m.msg_id)
                         && c.route(&r, true)
                         && status(&local, &m.msg_id)? == "queued"
                         && status(&local, &r.msg_id)? == "accepted"
                     {
-                        replies.push(json!({"id":r.msg_id,"text":r.text,"review_status":"accepted","source_host":r.from_host,"source_alias":r.from_alias}));
+                        replies.push(json!({"id":r.msg_id,"text":r.text,"review_status":"accepted","source_host":r.from_host,"source_alias":r.from_alias,"created_at_ms":r.created_at_ms}));
                     }
                 }
             }
-            Ok(json!({"id":m.msg_id,"replies":replies,"agent_consumed":"unknown"}))
+            replies.sort_by(|a, b| {
+                b["created_at_ms"]
+                    .as_i64()
+                    .cmp(&a["created_at_ms"].as_i64())
+                    .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+            });
+            let truncated = replies.len() > 16;
+            replies.truncate(16);
+            Ok(
+                json!({"id":m.msg_id,"replies":replies,"truncated":truncated,"agent_consumed":"unknown"}),
+            )
         }
         _ => Err("Unsupported peer draft operation".into()),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn fixture(root: &Path, shared: &Path) -> Config {
-        fs::create_dir(root).unwrap();
-        agent_hud_platform::delivery::private_dir(&super::super::config::private_root(root))
-            .unwrap();
-        local_write(&config_path(root),&serde_json::to_vec(&json!({"enabled":true,"shared_dir":shared,"local_host":"mac","local_alias":"review","peer_host":"windows","peer_alias":"review","key_hex":"ab".repeat(32),"allowed_callers":[{"client":"codex","session_id":"10000000-0000-4000-8000-000000000001"}]})).unwrap()).unwrap();
-        config_at(&config_path(root)).unwrap().unwrap()
-    }
-    #[test]
-    fn stage_own_status_and_reviewed_reply_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("private");
-        let shared = tmp.path().join("share");
-        fs::create_dir(&shared).unwrap();
-        fs::create_dir(shared.join("messages")).unwrap();
-        fs::create_dir(shared.join("review-receipts")).unwrap();
-        let c = fixture(&root, &shared);
-        let caller = &c.allowed_callers[0];
-        let args = json!({"name":"peer_stage","arguments":{"request_id":"20000000-0000-4000-8000-000000000001","text":"only a draft"}});
-        let result = local_call(&root, &c, caller, &args).unwrap();
-        assert_eq!(result["status"], "pending");
-        assert_eq!(local_call(&root, &c, caller, &args).unwrap(), result);
-        assert_eq!(fs::read_dir(shared.join("messages")).unwrap().count(), 0);
-        let mut wrong = args.clone();
-        wrong["arguments"]["text"] = json!("changed");
-        assert!(local_call(&root, &c, caller, &wrong).is_err());
-        wrong = args.clone();
-        wrong["arguments"]["to_host"] = json!("other");
-        assert!(local_call(&root, &c, caller, &wrong).is_err());
-        let id = result["id"].as_str().unwrap();
-        let read = json!({"name":"peer_status","arguments":{"id":id}});
-        let other = Caller {
-            client: "codex".into(),
-            session_id: "10000000-0000-4000-8000-000000000002".into(),
-        };
-        assert!(local_call(&root, &c, &other, &read).is_err());
-        assert_eq!(
-            local_call(&root, &c, caller, &read).unwrap()["status"],
-            "pending"
-        );
-        assert!(local_call(
-            &root,
-            &c,
-            caller,
-            &json!({"name":"publish","arguments":{"id":id}})
-        )
-        .is_err());
-        let local = ledger_path(&root);
-        let key = protocol::key(&c.key_hex).unwrap();
-        let m = own(&local, id, &c, caller, &key, now()).unwrap();
-        mark(&local, id, "queued").unwrap();
-        let reply = Envelope::draft(
-            "windows".into(),
-            "review".into(),
-            "mac".into(),
-            "review".into(),
-            "reviewed reply".into(),
-            Some(id.into()),
-            now(),
-            &key,
-        )
-        .unwrap();
-        let q = json!({"name":"peer_replies","arguments":{"id":id}});
-        assert_eq!(
-            local_call(&root, &c, caller, &q).unwrap()["replies"],
-            json!([])
-        );
-        local_write(
-            &file(&local, &reply.msg_id, "reviewed").unwrap(),
-            &encode(&reply).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            local_call(&root, &c, caller, &q).unwrap()["replies"][0]["text"],
-            "reviewed reply"
-        );
-        assert!(local_call(&root, &c, &other, &q).is_err());
-        let receipt = ReviewReceipt::create(&m, "accepted", &key, now()).unwrap();
-        cache_receipt(&local, &m, &serde_json::to_vec(&receipt).unwrap()).unwrap();
-        assert_eq!(
-            local_call(&root, &c, caller, &read).unwrap()["retained_status"],
-            "accepted"
-        );
-        assert_eq!(
-            local_call(&root, &c, caller, &read).unwrap()["native_consumed"],
-            "unknown"
-        );
-    }
-    #[test]
-    fn guarded_host_entry_disabled_and_wrong_identity_fail_closed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("private");
-        let shared = tmp.path().join("not-opened");
-        assert!(tools(&root).is_empty());
-        let c = fixture(&root, &shared);
-        let caller = &c.allowed_callers[0];
-        let args = json!({"name":"peer_stage","arguments":{"request_id":"20000000-0000-4000-8000-000000000002","text":"guarded entry"},"peer_caller":{"client":"codex","sessionId":caller.session_id,"turnId":"30000000-0000-4000-8000-000000000001"},"parent":std::process::id()});
-        let snap = json!({"mode":"live","generatedAt":chrono::Utc::now().to_rfc3339(),"sessions":[{"source":"codex","id":caller.session_id,"parentId":null,"hooks":{"state":"running","pids":[std::process::id()]}}]});
-        assert_eq!(tools(&root).len(), 3);
-        let mut invalid = args.clone();
-        invalid["peer_caller"] = Value::Null;
-        assert!(call(&root, &invalid, &snap).is_err());
-        invalid = args.clone();
-        invalid["peer_caller"]["sessionId"] = json!("10000000-0000-4000-8000-000000000099");
-        assert!(call(&root, &invalid, &snap).is_err());
-        invalid = args.clone();
-        invalid["peer_caller"]["turnId"] = Value::Null;
-        assert!(call(&root, &invalid, &snap).is_err());
-        assert!(!ledger_path(&root).exists());
-        assert_eq!(call(&root, &args, &snap).unwrap()["status"], "pending");
-        assert!(!shared.exists()); // transport unavailable yet stage remains local-only
-    }
-    #[test]
-    fn caller_snapshot_requires_exact_root_and_matching_process() {
-        let caller = Caller {
-            client: "codex".into(),
-            session_id: "10000000-0000-4000-8000-000000000001".into(),
-        };
-        let mut snap = json!({"mode":"live","generatedAt":chrono::Utc::now().to_rfc3339(),"sessions":[{"source":"codex","id":caller.session_id,"parentId":null,"hooks":{"state":"running","pids":[10]}}]});
-        assert!(match_snapshot(&caller, &snap, &[10]).is_ok());
-        assert!(match_snapshot(&caller, &snap, &[11]).is_err());
-        snap["sessions"][0]["parentId"] = json!("parent");
-        assert!(match_snapshot(&caller, &snap, &[10]).is_err());
-        snap["sessions"][0]["parentId"] = Value::Null;
-        let duplicate = snap["sessions"][0].clone();
-        snap["sessions"].as_array_mut().unwrap().push(duplicate);
-        assert!(match_snapshot(&caller, &snap, &[10]).is_err());
-    }
-}
+mod tests;
