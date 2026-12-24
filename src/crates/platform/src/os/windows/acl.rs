@@ -346,6 +346,31 @@ mod tests {
     }
 
     #[test]
+    fn peer_private_path_checks_real_acls_without_changing_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path().join("private");
+        private_directory(&private).unwrap();
+        let config = private.join("config.json");
+        std::fs::write(&config, b"synthetic").unwrap();
+        assert!(crate::verify_peer_private_path(&private, true).is_ok());
+        assert!(crate::verify_peer_private_path(&config, false).is_ok());
+        assert!(crate::verify_peer_private_path(&config, true).is_err());
+        let broad = temp.path().join("broad");
+        let user = sid().unwrap();
+        let descriptor =
+            descriptor(&format!("O:{user}D:P(A;OICI;GA;;;{user})(A;OICI;GR;;;WD)")).unwrap();
+        create_directory(&wide(broad.as_os_str()), &descriptor).unwrap();
+        let broad_file = broad.join("config.json");
+        std::fs::write(&broad_file, b"synthetic").unwrap();
+        assert!(crate::verify_peer_private_path(&broad, true).is_err());
+        assert!(crate::verify_peer_private_path(&broad_file, false).is_err());
+        // Validation did not silently fix the deliberately broad DACL.
+        assert!(!dacl::private(&broad, &user));
+        assert!(!dacl::private_file_acl(&broad_file, &user));
+        assert!(crate::verify_peer_private_path(&temp.path().join("missing"), false).is_err());
+    }
+
+    #[test]
     fn ownership_hint_names_the_directory_and_the_remedy() {
         let message = ownership_hint(Path::new(r"C:\Users\me\AppData\Local\AgentHUD\ipc"));
         assert!(message.contains(r"C:\Users\me\AppData\Local\AgentHUD\ipc"));

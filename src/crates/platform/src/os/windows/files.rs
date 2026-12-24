@@ -29,6 +29,35 @@ pub(crate) fn owner_only(path: &Path, metadata: &fs::Metadata) -> bool {
     owned_by_user(path, metadata)
 }
 
+/// Read-only, strict private peer-mailbox path verification. Unlike
+/// owner_only (used for files already protected by the app's own directory),
+/// this checks the actual DACL of an operator-supplied existing file too.
+pub(crate) fn verify_peer_private_path(path: &Path, directory: bool) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path).map_err(|_| "Private peer path unavailable")?;
+    if !path.is_absolute()
+        || metadata.file_type().is_symlink()
+        || metadata.file_attributes() & 0x400 != 0
+        || (directory && !metadata.is_dir())
+        || (!directory && !metadata.is_file())
+        || !acl::owned_path(path)
+    {
+        return Err("Private peer path must be owned by this user and not a reparse point".into());
+    }
+    let user = acl::sid()?;
+    let protected = if directory {
+        super::dacl::private(path, &user)
+    } else {
+        super::dacl::private_file_acl(path, &user)
+    };
+    if !protected {
+        return Err(
+            "Private peer path ACL is not restricted to the current user and SYSTEM".into(),
+        );
+    }
+    Ok(())
+}
+
 /// New files have an explicit current-user owner even in elevated processes.
 pub(crate) fn private_file(path: &Path, create_new: bool) -> io::Result<fs::File> {
     acl::private_file(path, create_new)

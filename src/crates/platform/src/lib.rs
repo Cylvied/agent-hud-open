@@ -39,6 +39,30 @@ pub use navigation::session_url;
 #[cfg(target_os = "macos")]
 pub use os::registered_applications;
 
+/// Verify an existing private local peer mailbox path without changing its
+/// owner, permissions or contents. Directories and files have different
+/// requirements on Windows; callers validate both the config parent and the
+/// file, plus the separate local ledger. Never use this for remote directories.
+pub fn verify_peer_private_path(path: &std::path::Path, directory: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        os::verify_peer_private_path(path, directory)
+    }
+    #[cfg(unix)]
+    {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| "Private peer path unavailable")?;
+        if !path.is_absolute()
+            || meta.file_type().is_symlink()
+            || (directory && !meta.is_dir())
+            || (!directory && !meta.is_file())
+            || !os::owner_only(path, &meta)
+        {
+            return Err("Private peer path must be owner-only and not a symbolic link".into());
+        }
+        Ok(())
+    }
+}
+
 /// The processes above `pid` in the same application bundle, nearest first
 /// (none outside a bundle, or on a host without bundles).
 pub fn app_ancestors(pid: u32) -> Vec<u32> {
