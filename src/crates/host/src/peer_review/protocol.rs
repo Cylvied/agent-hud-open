@@ -198,6 +198,12 @@ impl ReviewReceipt {
 mod tests {
     use super::*;
     #[test]
+    fn canonical_matches_python_utf8_fixture() {
+        let k = key(&"ab".repeat(32)).unwrap();
+        let e:Envelope=serde_json::from_value(serde_json::json!({"version":1,"msg_id":"aaaaaaaa-0000-4000-8000-000000000001","reply_to":null,"from_host":"mac","from_alias":"review","to_host":"win","to_alias":"review","kind":"request","text":"中文🌱\r\n\"quote\" \\ path","created_at_ms":1000,"expires_at_ms":601000,"sig":"cb01013d233a4c79c782cc7e4b0ab3656b3bc77c83b30e0104a588b344557ccc"})).unwrap();
+        assert!(e.verify(&k, 1000).is_ok());
+    }
+    #[test]
     fn rejects_mutation_expiry_and_duplicate_fields() {
         let k = key(&"ab".repeat(32)).unwrap();
         let mut e = Envelope::draft(

@@ -1,6 +1,6 @@
 # Reviewed peer mailbox (opt-in source-build feature)
 
-The Settings page **Reviewed peer messages** is an experimental, human-reviewed file mailbox. It is off by default. It does not register MCP tools, read Agent transcripts, start a session, execute commands, open a listener, or send any messages in the background. An explicit refresh reads only the dedicated mailbox. Preparing a draft is a local write; a separate preview and confirmation publishes the exact reviewed envelope into the paired peer's waiting inbox. Review or reject on the receiving side produces an authenticated review receipt, not an agent-delivery receipt.
+The Settings page **Reviewed peer messages** is an experimental, human-reviewed file mailbox. It is off by default. It does not register MCP tools, read Agent transcripts, start a session, execute commands, open a listener, or send any messages in the background. An explicit refresh reads only the dedicated mailbox. Preparing a draft is a local write; a separate preview and a native confirmation dialog (Cancel is the default) publishes the exact reviewed envelope into the paired peer's waiting inbox. Review or reject on the receiving side produces an authenticated review receipt, not an agent-delivery receipt.
 
 ## Requirements and setup boundary
 
@@ -29,7 +29,7 @@ Swap local and peer fields on the second host. To disable the feature, set `enab
 - `unknown`: an attempt was reserved in the local ledger but publication was uncertain. Do not retry that ID. Likewise, review can have succeeded locally while the peer receipt is uncertain.
 - `consumed` / `replied` as native agent execution states are **not implemented by this screen**. They cannot be inferred from a file transfer or approval. A fresh reply is separately signed and correlated with the reviewed inbound ID.
 
-Messages use the existing v1 fixture envelope, a strict pair route, HMAC-SHA256, a 10-minute validity window, UUIDs and an 8 KiB text limit. The human-review receipt has its own type and directory (not interchangeable with the older smoke-only receipt). Only currently valid signed rows appear; expired or invalid files are never actionable. The review button passes only the row ID and exact envelope signature; the native host revalidates both and routing. A duplicate or wrong signature is refused. No command or path in message text is interpreted. The ledger is local and not synchronized via the share.
+Messages use the existing v1 fixture envelope, a strict pair route, HMAC-SHA256, a 10-minute validity window, UUIDs and an 8 KiB text limit. The human-review receipt has its own type and directory (not interchangeable with the older smoke-only receipt). Expired authenticated rows appear as `expired`; invalid messages and orphan replies are never actionable. A reply must correlate to a real prior published reciprocal-route message in the local ledger. The review button passes only the row ID and exact envelope signature. The native host revalidates both and routing, shows the exact peer, ID and escaped message text in a native confirmation dialog, and revalidates again after confirmation. Review and reject share an exclusive local decision claim. A duplicate or wrong signature is refused. No command or path in message text is interpreted. The ledger is local and not synchronized via the share.
 
 ## Verification and limitations
 

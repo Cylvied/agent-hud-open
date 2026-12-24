@@ -1,5 +1,6 @@
 //! Opt-in human-reviewed file mailbox. It only stages and reviews text. No
 //! watchers, runtime delivery, network listeners or agent-callable endpoints.
+mod approval;
 mod protocol;
 use protocol::{Envelope, ReviewReceipt, MAX_ENVELOPE};
 use ring::hmac;
@@ -84,14 +85,36 @@ fn publish(folder: &Path, id: &str, bytes: &[u8]) -> Result<()> {
     let _ = fs::remove_file(&temp);
     result
 }
-fn envelope(path: &Path, key: &hmac::Key, at: i64) -> Result<Envelope> {
+fn read_envelope(path: &Path, key: &hmac::Key, at: i64, historical: bool) -> Result<Envelope> {
     let m: Envelope =
         serde_json::from_slice(&read(path, MAX_ENVELOPE)?).map_err(|_| "Invalid peer envelope")?;
-    m.verify(key, at)?;
+    m.verify(
+        key,
+        if historical {
+            at.min(m.expires_at_ms.saturating_sub(1))
+        } else {
+            at
+        },
+    )?;
     if path.file_stem().and_then(|s| s.to_str()) != Some(m.msg_id.as_str()) {
         return Err("Peer ID mismatch".into());
     }
     Ok(m)
+}
+fn envelope(path: &Path, key: &hmac::Key, at: i64) -> Result<Envelope> {
+    read_envelope(path, key, at, false)
+}
+fn correlate_reply(m: &Envelope, c: &Config, local: &Path, key: &hmac::Key, at: i64) -> Result<()> {
+    if let Some(parent) = &m.reply_to {
+        let original = read_envelope(&file(local, parent, "json")?, key, at, true)?;
+        if !c.route(&original, false)
+            || status(local, parent)? != "queued"
+            || original.msg_id != *parent
+        {
+            return Err("Reply parent was not published by this host".into());
+        }
+    }
+    Ok(())
 }
 impl Config {
     fn route(&self, m: &Envelope, incoming: bool) -> bool {
@@ -154,6 +177,7 @@ fn status(local: &Path, id: &str) -> Result<&'static str> {
         ("reviewed", "accepted"),
         ("rejected", "rejected"),
         ("attempt", "unknown"),
+        ("decision", "unknown"),
     ] {
         let path = file(local, id, suffix)?;
         if path.exists() {
@@ -199,6 +223,31 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
             .ok_or("Message ID required".to_string())
     };
     match method {
+        "approval_preview" => {
+            let op = params["operation"]
+                .as_str()
+                .ok_or("Approval operation required")?;
+            if !matches!(op, "publish" | "review" | "reject") {
+                return Err("Invalid approval operation".into());
+            }
+            let incoming = op != "publish";
+            let id = mid()?;
+            let m = envelope(
+                &file(if incoming { &remote } else { &local }, id, "json")?,
+                &key,
+                at,
+            )?;
+            if !c.route(&m, incoming)
+                || status(&local, id)? != "pending"
+                || params["sig"].as_str() != Some(m.sig.as_str())
+            {
+                return Err("Message is no longer pending".into());
+            }
+            if incoming {
+                correlate_reply(&m, &c, &local, &key, at)?;
+            }
+            Ok(json!({"envelope":m}))
+        }
         "state" => {
             let mut rows = Vec::new();
             for (folder, incoming) in [(&remote, true), (&local, false)] {
@@ -208,10 +257,12 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
                     if path.extension().and_then(|s| s.to_str()) != Some("json") {
                         continue;
                     }
-                    let Ok(m) = envelope(&path, &key, at) else {
+                    let Ok(m) = read_envelope(&path, &key, at, true) else {
                         continue;
                     };
-                    if !c.route(&m, incoming) {
+                    if !c.route(&m, incoming)
+                        || (incoming && correlate_reply(&m, &c, &local, &key, at).is_err())
+                    {
                         continue;
                     }
                     let mut s = status(&local, &m.msg_id)?;
@@ -242,7 +293,7 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
                             }
                         }
                     }
-                    rows.push(json!({"direction":if incoming{"inbound"}else{"outbound"},"status":s,"envelope":m}));
+                    rows.push(json!({"direction":if incoming{"inbound"}else{"outbound"},"status":if m.expires_at_ms<=at{"expired"}else{s},"retained_status":s,"envelope":m}));
                 }
             }
             Ok(
@@ -290,12 +341,15 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
             if publish(&remote, id, &encode(&m)?).is_err() {
                 return Ok(json!({"status":"unknown"}));
             }
-            mark(&local, id, "queued")?;
+            if mark(&local, id, "queued").is_err() {
+                return Ok(json!({"status":"unknown"}));
+            }
             Ok(json!({"status":"queued"}))
         }
         "review" | "reject" => {
             let id = mid()?;
             let m = envelope(&file(&remote, id, "json")?, &key, at)?;
+            correlate_reply(&m, &c, &local, &key, at)?;
             if params["sig"].as_str() != Some(m.sig.as_str())
                 || !c.route(&m, true)
                 || status(&local, id)? != "pending"
@@ -304,6 +358,10 @@ fn process(root: &Path, method: &str, params: &Value) -> Result<Value> {
             }
             // A review records the exact authenticated envelope locally; it
             // does not invoke an agent or claim that an agent consumed it.
+            // A shared exclusive local claim binds both outcomes, including
+            // across independently launched instances. A partial decision is
+            // uncertain; another call must not try the opposite result.
+            mark(&local, id, "decision")?;
             local_write(
                 &file(
                     &local,
@@ -347,108 +405,24 @@ pub(crate) async fn native_peer_review(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = LOCK.lock().map_err(|_| "Peer mailbox lock unavailable")?;
-        process(
-            &agent_hud_runtime::local_tools_directory()?,
-            &method,
-            &params,
-        )
+        let root = agent_hud_runtime::local_tools_directory()?;
+        if matches!(method.as_str(), "publish" | "review" | "reject") {
+            let preview = process(
+                &root,
+                "approval_preview",
+                &json!({"operation":method,"id":params["id"],"sig":params["sig"]}),
+            )?;
+            let envelope: Envelope = serde_json::from_value(preview["envelope"].clone())
+                .map_err(|_| "Invalid approval preview")?;
+            if !approval::confirm(&app, &method, &envelope)? {
+                return Err("Peer review cancelled".into());
+            }
+        }
+        process(&root, &method, &params)
     })
     .await
     .map_err(|_| "Peer review worker failed".to_string())?
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn configure(root: &Path, shared: &Path, local: &str, peer: &str) {
-        fs::create_dir(root).unwrap();
-        local_write(
-            &root.join("peer-review.json"),
-            &serde_json::to_vec(&json!({
-              "enabled":true,"shared_dir":shared,"local_host":local,"local_alias":"review",
-              "peer_host":peer,"peer_alias":"review","key_hex":"ab".repeat(32)
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
-    #[test]
-    fn human_review_roundtrip_duplicate_and_tamper() {
-        let tmp = tempfile::tempdir().unwrap();
-        let shared = tmp.path().join("share");
-        fs::create_dir(&shared).unwrap();
-        fs::create_dir(shared.join("messages")).unwrap();
-        fs::create_dir(shared.join("review-receipts")).unwrap();
-        let a = tmp.path().join("a");
-        let b = tmp.path().join("b");
-        configure(&a, &shared, "a", "b");
-        configure(&b, &shared, "b", "a");
-        let draft = process(&a, "stage", &json!({"text":"human-reviewed hello"})).unwrap();
-        let id = draft["id"].as_str().unwrap();
-        assert_eq!(
-            process(&b, "state", &json!({})).unwrap()["rows"]
-                .as_array()
-                .unwrap()
-                .len(),
-            0
-        );
-        let preview = process(&a, "state", &json!({})).unwrap();
-        let sig = preview["rows"][0]["envelope"]["sig"].as_str().unwrap();
-        assert!(process(&a, "publish", &json!({"id":id,"sig":"wrong"})).is_err());
-        assert_eq!(
-            process(&a, "publish", &json!({"id":id,"sig":sig})).unwrap()["status"],
-            "queued"
-        );
-        assert!(process(&a, "publish", &json!({"id":id,"sig":sig})).is_err());
-        let pending = process(&b, "state", &json!({})).unwrap();
-        assert_eq!(pending["rows"][0]["status"], "pending");
-        assert!(process(&b, "review", &json!({"id":id,"sig":"wrong"})).is_err());
-        assert_eq!(
-            process(&b, "review", &json!({"id":id,"sig":sig})).unwrap()["status"],
-            "accepted"
-        );
-        assert!(process(&b, "review", &json!({"id":id,"sig":sig})).is_err());
-        assert_eq!(
-            process(&a, "state", &json!({})).unwrap()["rows"][0]["status"],
-            "accepted"
-        );
-        let reply = process(&b, "stage", &json!({"text":"reply","reply_to":id})).unwrap();
-        assert_ne!(reply["id"], id);
-        let file = shared.join("messages").join(format!("{id}.json"));
-        let mut changed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        changed["text"] = json!("tamper");
-        fs::write(file, serde_json::to_vec(&changed).unwrap()).unwrap();
-        assert!(process(&b, "stage", &json!({"text":"bad","reply_to":id})).is_err());
-    }
-    #[test]
-    fn disabled_no_ledger_and_existing_destination_unknown() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        fs::create_dir(&root).unwrap();
-        assert_eq!(
-            process(&root, "state", &json!({})).unwrap()["enabled"],
-            false
-        );
-        assert!(!root.join("peer-review-ledger").exists());
-        let shared = tmp.path().join("share");
-        fs::create_dir(&shared).unwrap();
-        fs::create_dir(shared.join("messages")).unwrap();
-        fs::create_dir(shared.join("review-receipts")).unwrap();
-        let a = tmp.path().join("a");
-        configure(&a, &shared, "a", "b");
-        let stage = process(&a, "stage", &json!({"text":"one shot"})).unwrap();
-        let id = stage["id"].as_str().unwrap();
-        let state = process(&a, "state", &json!({})).unwrap();
-        let sig = state["rows"][0]["envelope"]["sig"].as_str().unwrap();
-        fs::write(
-            shared.join("messages").join(format!("{id}.json")),
-            b"existing",
-        )
-        .unwrap();
-        assert_eq!(
-            process(&a, "publish", &json!({"id":id,"sig":sig})).unwrap()["status"],
-            "unknown"
-        );
-        assert!(process(&a, "publish", &json!({"id":id,"sig":sig})).is_err());
-    }
-}
+mod tests;
