@@ -268,6 +268,18 @@ pub(crate) fn process_start(pid: i32) -> Option<i64> {
 /// fail closed. Hold one process handle throughout, so owner and creation time
 /// cannot accidentally refer to different processes after a PID is reused.
 pub(crate) fn process_stamp(pid: u32) -> Option<String> {
+    strict_stamp(pid, None)
+}
+
+/// A peer caller's birth stamp must belong to the exact expected native image.
+/// Compare its canonical image and birth time under the same live process
+/// handle; a separately resolved PID could have been reused between queries.
+pub(crate) fn peer_process_image_stamp(pid: u32, expected: &std::path::Path) -> Option<String> {
+    let expected = expected.canonicalize().ok()?;
+    strict_stamp(pid, Some(&expected))
+}
+
+fn strict_stamp(pid: u32, expected: Option<&std::path::Path>) -> Option<String> {
     use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
     if pid == 0 {
         return None;
@@ -292,6 +304,14 @@ pub(crate) fn process_stamp(pid: u32) -> Option<String> {
     // SAFETY: both SIDs are owned by their TOKEN_USER buffers.
     if unsafe { EqualSid(sid(&owner), sid(&me)) } == 0 {
         return None;
+    }
+    if let Some(expected) = expected {
+        let actual = PathBuf::from(image_path(handle.0)?).canonicalize().ok()?;
+        // `canonicalize` resolves the filesystem path. An unresolved or
+        // differently cased result does not get a permissive string fallback.
+        if actual != expected {
+            return None;
+        }
     }
     let ticks = filetime_ticks(creation_filetime(handle.0)?);
     if ticks == 0 || !handle_runs(handle.0) {
@@ -411,8 +431,16 @@ mod tests {
         let ft = creation_filetime(unsafe { GetCurrentProcess() }).unwrap();
         assert_eq!(raw, filetime_ticks(ft));
         assert!(raw > 0);
+        let image = std::env::current_exe().unwrap();
+        assert_eq!(peer_process_image_stamp(own, &image), Some(stamp.clone()));
+        let other_image =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\cmd.exe");
+        assert!(other_image.is_file());
+        assert_eq!(peer_process_image_stamp(own, &other_image), None);
+        assert_eq!(peer_process_image_stamp(own, &image.join("missing")), None);
         assert_eq!(process_stamp(0), None);
         assert_eq!(process_stamp(u32::MAX), None);
+        assert_eq!(peer_process_image_stamp(u32::MAX, &image), None);
 
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -428,10 +456,13 @@ mod tests {
         let pid = child.id();
         let child_stamp = process_stamp(pid).expect("live child process has an identity");
         assert_ne!(child_stamp, stamp);
-        assert_eq!(process_stamp(pid), Some(child_stamp));
+        assert_eq!(process_stamp(pid), Some(child_stamp.clone()));
+        assert_eq!(peer_process_image_stamp(pid, &image), Some(child_stamp));
+        assert_eq!(peer_process_image_stamp(pid, &other_image), None);
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
         assert_eq!(process_stamp(pid), None);
+        assert_eq!(peer_process_image_stamp(pid, &image), None);
     }
 
     #[test]
